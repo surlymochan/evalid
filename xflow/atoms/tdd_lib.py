@@ -16,6 +16,11 @@ Every other file is pinned to the recorded HEAD: I6b materializes it from
 sealed one while the stored manifest stays proportional to the change.
 Outside a git work tree the legacy full-tree copy is used unchanged.
 """
+# M19 slice 2 (#232): defer annotation evaluation so this file imports on
+# Python 3.9 (PEP 604 `X | Y` unions in signatures); the workflow engine
+# runs atoms with the cell's `python3`, which the dataset may pin to 3.9.
+from __future__ import annotations
+
 import hashlib
 import json
 import os

@@ -30,6 +30,11 @@ assert, and a ``pytest_unavailable`` verdict becomes a fail finding of its
 own. When no i6d-0.json exists (I6d not run, e.g. a change with no Python
 tests) this review behaves exactly as before.
 """
+# M19 slice 2 (#232): defer annotation evaluation so this file imports on
+# Python 3.9 (PEP 604 `X | Y` unions in signatures); the workflow engine
+# runs atoms with the cell's `python3`, which the dataset may pin to 3.9.
+from __future__ import annotations
+
 import argparse
 import json
 import subprocess
