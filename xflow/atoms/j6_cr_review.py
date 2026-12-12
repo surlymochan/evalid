@@ -42,6 +42,11 @@ and served from memory on later reads; a changed file is re-read.
 The proof is written to specs/changes/<change_id>/cr/review-0.json; that
 directory is excluded from the reviewed diff.
 """
+# M19 slice 2 (#232): defer annotation evaluation so this file imports on
+# Python 3.9 (PEP 604 `X | Y` unions in signatures); the workflow engine
+# runs atoms with the cell's `python3`, which the dataset may pin to 3.9.
+from __future__ import annotations
+
 import argparse
 import fnmatch
 import hashlib
