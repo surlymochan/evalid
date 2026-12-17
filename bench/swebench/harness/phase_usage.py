@@ -47,14 +47,21 @@ def phase_windows(execution_log: Path) -> list[dict]:
 
     Returns [{phase, workflow_run_id, start_ms, end_ms}] in log order. A
     window opens at `phase_started` and stays active until the next
-    `phase_started`, at `workflow_completed`, or at the last log line —
-    whichever comes first (M19 slice 1, #230 fix 1: the "active interval"
-    semantics). `phase_completed` and `workflow_failed` no longer close a
-    window: the engine's phase window used to be only the bookkeeping
-    instant when the executor ran a local atom (measured 0.4 s for a whole
-    phase), while the driver actually works after the human gate / outside
-    the engine call, so messages never landed inside the window. Skipped
-    phases never open a window (no agent time is spent inside them).
+    `phase_started` or at `workflow_completed` — whichever comes first
+    (M19 slice 1, #230 fix 1: the "active interval" semantics).
+    `phase_completed` and `workflow_failed` no longer close a window: the
+    engine's phase window used to be only the bookkeeping instant when
+    the executor ran a local atom (measured 0.4 s for a whole phase),
+    while the driver actually works after the human gate / outside the
+    engine call, so messages never landed inside the window. M20 slice 1
+    (#236): a window still open at end of log (gate stop / failed run —
+    the normal driver loop) extends to the end of the session instead of
+    closing at the last log line; the driver's work between the stop and
+    the resume invocation is that phase's work, and closing at the last
+    log line bucketed all of it into `_outside_workflow` (M19 matrix:
+    the one cell that ran the workflow still produced only an outside
+    row). Skipped phases never open a window (no agent time is spent
+    inside them).
     Resumed runs simply produce more windows, grouped by their own
     workflow_run_id. Adjacent windows share their boundary timestamp; a
     message landing exactly on it is attributed to the earlier window.
@@ -97,8 +104,11 @@ def phase_windows(execution_log: Path) -> list[dict]:
             }
         elif kind == "workflow_completed":
             close(ms)
-    if open_window is not None and last_ms is not None:
-        close(last_ms)
+    if open_window is not None:
+        # Unfinished run: the phase stays active for the rest of the
+        # session (see docstring). bucket_usage only joins messages that
+        # exist, so an infinite end cannot invent usage.
+        close(float("inf"))
     return windows
 
 

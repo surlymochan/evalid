@@ -521,7 +521,16 @@ export class WorkflowExecutor {
       let parsed = {};
       try { parsed = JSON.parse(stdout.trim()); } catch { parsed = { ok: result.status === 0 }; }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
+      // M20 slice 1 (#236): a failing gate atom's stdout carries the
+      // [FAIL] check lines the driver needs to act; truncating to 120
+      // chars left only {"ok":false} and drivers abandoned the run.
+      if (result.status !== 0 && stdout.trim()) {
+        console.log(stdout.trim().slice(0, 4000));
+      }
       const output = { ok: result.status === 0, ...parsed };
+      if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
+        output.stdout_tail = stdout.trim().slice(-2000);
+      }
       this.captureAtomResult(atomRef.id, output);
       await this.logAtomRun({
         ...logBase,
@@ -833,7 +842,9 @@ export class WorkflowExecutor {
     const phaseId = phase?.id || 'workflow';
     console.error(`\n✗ Workflow "${this.workflow.name}" stopped at phase "${phaseId}"`);
     console.error(`  Reason: ${reason}${detail ? ` — ${detail}` : ''}`);
-    console.error(`  Resume: xflow workflow run workflows/${this.workflow.name}.yaml`);
+    // Alias form: workflows/<name>.yaml only exists inside the evalid
+    // repo; the alias resolves to the package builtin anywhere (#236).
+    console.error(`  Resume: xflow workflow run ${this.workflow.name}`);
     if (this.exitOnFailure) {
       process.exit(1);
     }

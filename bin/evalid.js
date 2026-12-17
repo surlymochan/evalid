@@ -6496,6 +6496,19 @@ function resolveWorkflowPath(value, { projectRoot = process.cwd(), projectConfig
   if (aliases[value]) {
     return resolvePathFromProject(projectRoot, aliases[value]);
   }
+  // M20 slice 1 (#236): the documented entry is
+  // `xflow workflow run workflows/yolo.yaml`, but that relative path only
+  // exists inside this repo — in an external project it dead-ended with
+  // "Workflow file not found" and drivers abandoned the workflow (M19
+  // matrix: 0/45 named phase rows). The builtin tracks ship in the
+  // package, so fall back to them when the project has no such file; a
+  // project-local workflows/<track>.yaml still wins (customization).
+  const builtinPath = String(value).match(/^(?:\.\/)?workflows\/(yolo|corps)\.yaml$/)
+    || String(value).match(/^builtin:(yolo|corps)$/);
+  if (builtinPath) {
+    const local = resolve(projectRoot, 'workflows', `${builtinPath[1]}.yaml`);
+    return existsSync(local) ? local : resolve(ROOT, 'workflows', `${builtinPath[1]}.yaml`);
+  }
   return value;
 }
 

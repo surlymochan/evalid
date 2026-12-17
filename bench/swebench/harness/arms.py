@@ -211,8 +211,11 @@ Do not run `xflow guide`, `xflow doctor`, or `xflow goal audit` up front: they a
 diagnostics for when setup looks wrong, not startup steps (M18 #224: the old
 five-command startup cost five round trips and five output reads before any work).
 For implementation, use `xflow:plan` first, then `xflow:yolo` or `xflow:corps`
-without re-planning. Preserve the split TDD order: tdd-red before execute,
-tdd-green after execute, with I6c quality proof.
+without re-planning. Drive the workflow with the executor, one invocation
+per gate stop: `xflow workflow run yolo --title "<issue title>" --change-type backend`
+(the `yolo` alias resolves to the installed builtin; do the phase's work
+between stops, then re-run the same command to resume). Preserve the split
+TDD order: tdd-red before execute, tdd-green after execute, with I6c quality proof.
 Skill entry docs from this install: `{skills}`.
 `xflow` is on PATH. Local contract: `.as-xflow/config.json`.
 """
