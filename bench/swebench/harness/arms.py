@@ -212,13 +212,34 @@ diagnostics for when setup looks wrong, not startup steps (M18 #224: the old
 five-command startup cost five round trips and five output reads before any work).
 For implementation, use `xflow:plan` first, then `xflow:yolo` or `xflow:corps`
 without re-planning. Drive the workflow with the executor, one invocation
-per gate stop: `xflow workflow run yolo --title "<issue title>" --change-type backend`
-(the `yolo` alias resolves to the installed builtin; do the phase's work
-between stops, then re-run the same command to resume). Preserve the split
+per gate stop: `xflow workflow run yolo --title "<issue title>" --change-type backend
+--tdd-red-command "<failing-test command>" --tdd-green-command "<test command>"`
+(the `yolo` alias resolves to the installed builtin; the tdd flags are
+required or the run stops at tdd-red with no test command; do the phase's
+work between stops, then re-run the same command to resume). Preserve the split
 TDD order: tdd-red before execute, tdd-green after execute, with I6c quality proof.
 Skill entry docs from this install: `{skills}`.
 `xflow` is on PATH. Local contract: `.as-xflow/config.json`.
 """
+
+# M20 slice 2 (#238): the drive sequence must ride in the prompt itself.
+# Small-matrix evidence (raw-m20s2, 3 openflow cells): with only "Use the
+# installed workflow tool" in the prompt and the sequence solely in the
+# repo AGENTS.md, 2/3 drivers never invoked the workflow at all and the
+# third found it late, then stopped at tdd-red for a missing
+# --tdd-red-command and hand-edited instead of resuming. Named phase
+# coverage was 1/3 cells. Inline the exact commands here.
+OPENFLOW_DRIVE = """Drive this change through the installed workflow tool, in this order:
+1. `xflow goal set "<one-line direction>" --project-root .`
+2. Write the failing test first (tdd-red seals it), then start the workflow:
+   `xflow workflow run yolo --title "<issue title>" --change-type backend --tdd-red-command "{test_cmd}" --tdd-green-command "{test_cmd}"`
+   (replace <test file> with the test file you wrote; both tdd flags are
+   required, without them the run stops at tdd-red.)
+3. The workflow stops at gate boundaries. At each stop, do that phase's
+   work, then re-run the exact same `xflow workflow run yolo ...` command
+   to resume. Do not hand-edit source before the first workflow run, and
+   do not abandon the workflow after a stop: resume it until it completes
+   or a stop tells you a human gate is pending."""
 
 
 def arm_openflow(inst, repo, venv, events, tid):
@@ -235,7 +256,8 @@ def arm_openflow(inst, repo, venv, events, tid):
     (events / "measure-from.txt").write_text(E.sh(GIT + ["rev-parse", "HEAD"], cwd=repo).stdout.strip())
     (events / "tool-version.json").write_text(json.dumps({"name": "openflow", "version": version,
                                                           "tarball_sha256": "49d17f9af87c04a85fe4fb4395da7b64249da65a5701fe22f1f44600e171b03f"}))
-    prompt = base_prompt(inst, repo, venv) + "\nUse the installed workflow tool for this change."
+    prompt = (base_prompt(inst, repo, venv) + "\n\n"
+              + OPENFLOW_DRIVE.format(test_cmd=E.tdd_command(inst, venv)))
     return [run_pi(tid, repo, prompt, events, CAP_S, env)]
 
 
