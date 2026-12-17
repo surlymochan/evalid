@@ -166,6 +166,18 @@ def visible_command(inst: dict, venv: Path) -> str:
     return f"{py} -m pytest -rA <test file>"
 
 
+def tdd_command(inst: dict, venv: Path) -> str:
+    """Single runnable test command (with <test file> placeholder) for the
+    workflow's --tdd-red-command/--tdd-green-command flags. Unlike
+    visible_command this must be one command, no parenthetical alternative
+    (M20 slice 2, #238: the flags are required or tdd-red stops)."""
+    s = specs(inst)
+    py = f"{venv}/bin/python"
+    if "bin/test" in s["test_cmd"]:
+        return f"{py} bin/test -C <test file>"
+    return f"{py} -m pytest -rA <test file>"
+
+
 def test_files(inst: dict) -> list[str]:
     files = []
     for line in inst["test_patch"].splitlines():

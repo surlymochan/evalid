@@ -844,7 +844,13 @@ export class WorkflowExecutor {
     console.error(`  Reason: ${reason}${detail ? ` — ${detail}` : ''}`);
     // Alias form: workflows/<name>.yaml only exists inside the evalid
     // repo; the alias resolves to the package builtin anywhere (#236).
-    console.error(`  Resume: xflow workflow run ${this.workflow.name}`);
+    // M20 slice 2 (#238): a tdd stop almost always means the driver never
+    // passed the test commands (bench cell sympy-18199 stopped exactly
+    // here and hand-edited instead of resuming). Name the missing flags.
+    const tddHint = phaseId.startsWith('tdd-')
+      ? ' --tdd-red-command "<failing-test command>" --tdd-green-command "<test command>"'
+      : '';
+    console.error(`  Resume: xflow workflow run ${this.workflow.name}${tddHint}`);
     if (this.exitOnFailure) {
       process.exit(1);
     }

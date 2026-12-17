@@ -85,7 +85,7 @@ describe('M20 phase trigger chain', () => {
       const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, CHANGE_ID: 'chg-m20-run' };
       const init = spawnSync('node', [CLI, 'init', '--project-root', projectRoot], { cwd: projectRoot, env, encoding: 'utf8' });
       assert.equal(init.status, 0, init.stderr || init.stdout);
-      const run = spawnSync('node', [CLI, 'workflow', 'run', 'workflows/yolo.yaml', '--title', 'Fix the thing', '--change-type', 'backend'], {
+      const run = spawnSync('node', [CLI, 'workflow', 'run', 'workflows/yolo.yaml', '--title', 'Fix the thing', '--change-type', 'backend', '--lite'], {
         cwd: projectRoot,
         env,
         encoding: 'utf8',
@@ -101,6 +101,9 @@ describe('M20 phase trigger chain', () => {
         `run never advanced past change-init (started=${started}); output: ${run.stdout}\n${run.stderr}`,
       );
       assert.doesNotMatch(run.stderr, /Resume: xflow workflow run workflows\//);
+      // M20 slice 2 (#238): the tdd-red stop must name the missing flags;
+      // a bare resume line left the bench driver hand-editing instead.
+      assert.match(run.stderr, /Resume: xflow workflow run yolo --tdd-red-command/);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
       rmSync(binDir, { recursive: true, force: true });
