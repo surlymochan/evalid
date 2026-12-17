@@ -11,7 +11,7 @@ track; planning is shared with `xflow:plan`.
 ## How to run
 
 ```bash
-xflow workflow validate workflows/yolo.yaml
+xflow workflow validate yolo
 ```
 
 Then execute the workflow phases in order.
@@ -19,7 +19,7 @@ Then execute the workflow phases in order.
 For a full run:
 
 ```bash
-xflow workflow run workflows/yolo.yaml --title "<中文标题>" --change-type backend
+xflow workflow run yolo --title "<中文标题>" --change-type backend
 ```
 
 Drive the run with one `workflow run` invocation per gate stop. Do not

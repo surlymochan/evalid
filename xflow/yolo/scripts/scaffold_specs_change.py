@@ -350,6 +350,25 @@ Define as CSS variables:
 """
 
 
+def issue_template(title: str) -> str:
+    # M20 slice 1 (#236): the change-init gate (pre-openissue) requires
+    # issue.md with body content, but the scaffold never created it, so
+    # the first workflow run in any fresh project stopped gate_failed
+    # before a single phase window could cover driver work. Scaffold it
+    # alongside proposal/plan/tasks; the driver fills in the real body
+    # before openissue consumes it.
+    return f"""# {title}
+
+## Problem
+
+-
+
+## Acceptance
+
+-
+"""
+
+
 PROPOSAL_TEMPLATE = """# Proposal
 
 ## Objective
@@ -634,6 +653,7 @@ def main() -> int:
     if args.with_design:
         ensure_text(project_root / "DESIGN.md", DESIGN_TEMPLATE)
 
+    ensure_text(change_root / "issue.md", issue_template(args.title or args.change_id))
     ensure_text(change_root / "proposal.md", PROPOSAL_TEMPLATE)
     ensure_text(change_root / "plan.md", PLAN_TEMPLATE)
     if args.with_findings or args.change_type in ("frontend", "full-stack"):

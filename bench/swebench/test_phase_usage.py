@@ -61,16 +61,24 @@ class PhaseWindowsTest(unittest.TestCase):
             self.assertEqual(windows[1]["end_ms"], ms(9))
             self.assertTrue(all(w["workflow_run_id"] == "wf_1" for w in windows))
 
-    def test_unterminated_phase_closes_at_last_log_line(self):
+    def test_unterminated_phase_extends_to_session_end(self):
+        # M20 slice 1 (#236): a gate stop leaves the phase open; driver
+        # work after the last log line is that phase's work, not outside.
         with TemporaryDirectory() as d:
             log = Path(d) / "execution.ndjson"
             log.write_text("\n".join([
                 log_line(0, "phase_started", phase_id="plan", workflow_run_id="wf_1"),
                 log_line(3, "gate_check", phase_id="plan"),
+                log_line(4, "workflow_failed", workflow_run_id="wf_1"),
             ]))
             windows = PU.phase_windows(log)
             self.assertEqual(len(windows), 1)
-            self.assertEqual(windows[0]["end_ms"], ms(3))
+            self.assertEqual(windows[0]["end_ms"], float("inf"))
+            events = Path(d) / "agent-events.jsonl"
+            events.write_text(message(600, {"input": 10, "output": 5, "cacheRead": 100}))
+            buckets = PU.bucket_usage(events, windows)
+            self.assertEqual(buckets[("wf_1", "plan")]["input"], 10)
+            self.assertNotIn((None, PU.OUTSIDE_PHASE), buckets)
 
     def test_missing_log_yields_no_windows(self):
         self.assertEqual(PU.phase_windows(Path("/nonexistent/execution.ndjson")), [])
