@@ -18,6 +18,7 @@ from common import (  # noqa: E402
     get_current_branch,
     get_remote_url,
     gh_json,
+    is_local_only_status,
     load_status,
     remote_branch_exists,
     resolve_project_context,
@@ -80,6 +81,24 @@ def run_doctor_checks(
     checkout_path_override: str | Path | None = None,
 ) -> dict[str, Any]:
     status_path, status = load_status(project_root, change_id)
+
+    # Local degradation (#240): remote consistency checks are meaningless
+    # without gh/remote/a real issue; report degraded-ok instead of
+    # hard-failing every gate that consults doctor.
+    if is_local_only_status(status):
+        marker = status.get("remote_ceremony") or {}
+        checks = [
+            check("status-file", status_path.exists(), f"Loaded status file {status_path}", value=str(status_path)),
+            check(
+                "remote-ceremony-local-only",
+                False,
+                "Remote ceremony degraded to local-only; doctor remote checks skipped: "
+                + ", ".join(marker.get("reasons") or []),
+                severity="warn",
+                value=marker,
+            ),
+        ]
+        return {"change_id": change_id, "ok": True, "hard_failures": 0, "warnings": 1, "checks": checks}
 
     repo = repo or status.get("issue_repo") or status.get("target_repo")
     issue_number = issue_number or status.get("issue_number")

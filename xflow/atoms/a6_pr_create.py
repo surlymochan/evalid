@@ -5,7 +5,7 @@ Uses gh pr create. Reads change context from status.json.
 """
 import sys, os, json, argparse, subprocess
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
-from common import load_status
+from common import is_local_only_status, load_status
 
 def main():
     p = argparse.ArgumentParser()
@@ -16,6 +16,12 @@ def main():
     args = p.parse_args()
 
     _, status = load_status(args.project_root, args.change_id)
+    # Local degradation (#240): no remote ceremony, no PR to create.
+    if is_local_only_status(status):
+        print(json.dumps({'ok': True, 'skipped': True, 'degraded': True, 'mode': 'local_only',
+                          'reason': 'remote_ceremony_local_only',
+                          'reasons': (status.get('remote_ceremony') or {}).get('reasons', [])}))
+        return
     repo = status.get('code_repo', '')
     branch = status.get('branch_name', '')
     issue_num = status.get('issue_number')

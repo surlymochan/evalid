@@ -8,16 +8,20 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from doctor import run_doctor_checks  # noqa: E402
 from common import (  # noqa: E402
+    PLACEHOLDER_ISSUE_REPO,
     assert_status_transition_allowed,
     assert_stage_transition_allowed,
     ensure_branch_checked_out,
     find_git_root,
+    is_local_only_status,
     get_current_branch,
     get_remote_url,
     load_status,
     maybe_relative,
+    record_local_only,
     record_stage_transition,
     record_value_transition,
+    remote_ceremony_degradation_reasons,
     resolve_project_context,
     save_status,
     set_project_single_select_status,
@@ -53,6 +57,44 @@ def main() -> int:
     checkout_path = Path(args.checkout_path or status.get("checkout_path") or find_git_root(args.project_root))
     assert_stage_transition_allowed(status.get("current_stage"), "tdd", current_status=status.get("status"))
     assert_status_transition_allowed(status.get("status"), "active")
+
+    # Local degradation (#240): openissue already recorded local-only, or
+    # the remote ceremony still cannot run here (no gh / no remote /
+    # placeholder repo) and no real issue exists. Complete locally
+    # instead of stop-looping on doctor/project/comment calls.
+    reasons = remote_ceremony_degradation_reasons(checkout_path, repo or "")
+    if is_local_only_status(status) or (reasons and not issue_number):
+        record_value_transition(status, "status", "active", reason="exec entered active implementation (local-only)")
+        record_stage_transition(status, "tdd", reason="exec moved the change into active implementation (local-only)")
+        status["verification_status"] = "running"
+        status["next_action"] = "Implement locally, then verify and archive."
+        if repo and repo != PLACEHOLDER_ISSUE_REPO:
+            status["target_repo"] = repo
+            status["issue_repo"] = repo
+        status["branch_name"] = branch_name or status.get("branch_name")
+        status["checkout_path"] = str(checkout_path)
+        status["execution_started"] = True
+        marker = record_local_only(
+            status,
+            reasons,
+            ["doctor_precheck", "project_set_status", "issue_comment_fallback", "doctor_postcheck"],
+        )
+        save_status(status_path, status)
+        result = {
+            "change_id": args.change_id,
+            "degraded": True,
+            "mode": "local_only",
+            "reasons": marker["reasons"],
+            "branch_name": status.get("branch_name"),
+            "checkout_path": str(checkout_path),
+            "status_path": maybe_relative(status_path, base=args.project_root),
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Execution prepared locally for {args.change_id} (remote ceremony degraded: {', '.join(marker['reasons'])})")
+            print(f"Status: {status_path}")
+        return 0
 
     if not repo or not issue_number or not branch_name:
         raise SystemExit("status.json must include target_repo, issue_number, and branch_name or they must be passed explicitly.")
