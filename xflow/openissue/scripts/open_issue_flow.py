@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from doctor import run_doctor_checks  # noqa: E402
 from common import (  # noqa: E402
+    PLACEHOLDER_ISSUE_REPO,
     assert_stage_transition_allowed,
     assert_status_transition_allowed,
     discover_project_from_issue,
@@ -25,8 +27,11 @@ from common import (  # noqa: E402
     record_stage_transition,
     record_value_transition,
     local_branch_exists,
+    is_local_only_status,
     maybe_relative,
     now_iso,
+    record_local_only,
+    remote_ceremony_degradation_reasons,
     read_text,
     remote_branch_exists,
     run,
@@ -39,7 +44,6 @@ from common import (  # noqa: E402
 
 
 DEFAULT_ISSUE_REPO = os.environ.get("XFLOW_DEFAULT_ISSUE_REPO", "").strip()
-PLACEHOLDER_ISSUE_REPO = "owner/internal-tracker"
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,6 +91,29 @@ def resolve_issue_repo(args: argparse.Namespace, checkout_path: Path | None = No
     raise SystemExit("Issue repo is required. Pass --repo, set .as-xflow/config.json issue_routing.repo, or run from a GitHub checkout.")
 
 
+def resolve_issue_repo_lenient(args: argparse.Namespace, checkout_path: Path) -> str | None:
+    """Repo resolution that never raises; None means unresolved (#240)."""
+    repo = args.repo or configured_issue_repo(args.project_root) or DEFAULT_ISSUE_REPO
+    if repo:
+        return repo
+    try:
+        return parse_repo_from_remote_url(get_remote_url(checkout_path))
+    except Exception:
+        return None
+
+
+def resolve_code_checkout_lenient(preferred: str | None, project_root: str | Path) -> Path:
+    if preferred:
+        checkout_path = Path(preferred).expanduser().resolve()
+        if not checkout_path.exists():
+            raise SystemExit(f"Checkout path does not exist: {checkout_path}")
+        return checkout_path
+    try:
+        return find_git_root(project_root)
+    except Exception:
+        return Path(project_root).expanduser().resolve()
+
+
 def load_issue_body(args: argparse.Namespace) -> str | None:
     if args.body_file:
         return Path(args.body_file).expanduser().read_text(encoding="utf-8")
@@ -130,7 +157,7 @@ def get_checkout_default_branch(checkout_path: Path) -> str:
             stripped = line.strip()
             if stripped.startswith("HEAD branch:"):
                 branch_name = stripped.split(":", 1)[1].strip()
-                if branch_name:
+                if branch_name and branch_name != "(unknown)":
                     return branch_name
     except subprocess.CalledProcessError:
         pass
@@ -362,16 +389,106 @@ def ensure_linked_branch(issue_repo: str, issue_number: int, branch_name: str, b
     }
 
 
+def run_local_only_openissue(
+    args: argparse.Namespace,
+    status_path: Path,
+    status: dict[str, object],
+    checkout_path: Path,
+    issue_repo: str | None,
+    reasons: list[str],
+) -> int:
+    """Local degradation (#240): no gh / no remote / placeholder repo.
+
+    Skips every remote action, records the degradation in status.json,
+    and completes normally so the driver does not resume-loop on a stop
+    it can never fix from inside the cell.
+    """
+    change_root = Path(args.project_root).expanduser().resolve() / "specs" / "changes" / args.change_id
+    issue_doc_path = change_root / "issue.md"
+    title = args.title or status.get("issue_title") or status.get("title") or args.change_id
+    body = load_issue_body(args)
+    if not body and issue_doc_path.exists():
+        body = issue_doc_path.read_text(encoding="utf-8")
+    if not body:
+        body = f"Local-only change `{args.change_id}` (remote ceremony degraded: {', '.join(reasons)})."
+    try:
+        current_branch = run_stdout(["git", "branch", "--show-current"], cwd=checkout_path)
+    except Exception:
+        current_branch = ""
+    branch_name = args.branch_name or current_branch or f"local-{slugify(args.change_id)}"
+    hydrate_change_docs(args.project_root, args.change_id, str(title), body, branch_name)
+
+    record_value_transition(status, "status", "active", reason="openissue local-only degradation prepared the change")
+    record_stage_transition(status, "plan", reason="openissue local-only degradation prepared local tracking")
+    status["archival_status"] = "not_ready"
+    real_repo = issue_repo if issue_repo and issue_repo != PLACEHOLDER_ISSUE_REPO else None
+    status["target_repo"] = real_repo
+    status["issue_repo"] = real_repo
+    status.pop("code_repo", None)
+    status.pop("issue_number", None)
+    status.pop("issue_url", None)
+    status["issue_title"] = title
+    status["branch_name"] = branch_name
+    status["base_branch"] = args.base_branch or current_branch or branch_name
+    status["checkout_path"] = str(checkout_path)
+    status["next_action"] = "Continue locally; remote issue/branch ceremony was degraded (see remote_ceremony in status.json)."
+    status["issue_prepared_at"] = now_iso()
+    marker = record_local_only(
+        status,
+        reasons,
+        ["issue_create_or_patch", "branch_push_and_link", "doctor_postcheck"],
+    )
+    save_status(status_path, status)
+    result = {
+        "change_id": args.change_id,
+        "degraded": True,
+        "mode": "local_only",
+        "reasons": marker["reasons"],
+        "repo": real_repo,
+        "branch_name": branch_name,
+        "checkout_path": str(checkout_path),
+        "status_path": maybe_relative(status_path, base=args.project_root),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Prepared change {args.change_id} (local-only, remote ceremony degraded: {', '.join(marker['reasons'])})")
+        print(f"Branch: {branch_name} (local record only, not pushed)")
+        print(f"Checkout: {checkout_path}")
+        print(f"Status: {status_path}")
+    return 0
+
+
 def main() -> int:
     args = parse_args()
     scaffold_change_workspace(args)
     status_path, status = load_status(args.project_root, args.change_id)
+
+    # Idempotent re-entry: A2 re-invokes this same flow after A1. A
+    # prepared change (remote or local-only) is already done; re-running
+    # must not fail stage assertions or repeat remote actions (#240).
+    if status.get("branch_name") and status.get("checkout_path") and (
+        status.get("issue_number") or is_local_only_status(status)
+    ):
+        print(json.dumps({
+            "ok": True,
+            "skipped": True,
+            "reason": "issue_already_prepared_local_only" if is_local_only_status(status) else "issue_already_prepared",
+            "issue_number": status.get("issue_number"),
+            "branch_name": status.get("branch_name"),
+            "checkout_path": status.get("checkout_path"),
+        }))
+        return 0
+
     assert_stage_transition_allowed(status.get("current_stage"), "plan", current_status=status.get("status"))
     assert_status_transition_allowed(status.get("status"), "active")
 
     issue_body = load_issue_body(args)
-    checkout_path = resolve_code_checkout(args.checkout_path, args.project_root)
-    issue_repo = resolve_issue_repo(args, checkout_path)
+    checkout_path = resolve_code_checkout_lenient(args.checkout_path, args.project_root)
+    issue_repo = resolve_issue_repo_lenient(args, checkout_path)
+    reasons = remote_ceremony_degradation_reasons(checkout_path, issue_repo or "")
+    if reasons:
+        return run_local_only_openissue(args, status_path, status, checkout_path, issue_repo, reasons)
     enforce_evalid_openissue_contract(issue_repo, args.title, issue_body, checkout_path)
     issue = create_or_update_issue(issue_repo, args.title, issue_body, args.issue_number)
     issue_number = int(issue["number"])

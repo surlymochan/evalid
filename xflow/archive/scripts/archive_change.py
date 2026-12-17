@@ -9,7 +9,7 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 
 from doctor import run_doctor_checks  # noqa: E402
-from common import assert_stage_transition_allowed, assert_status_transition_allowed, find_git_root, get_current_branch, get_remote_url, load_status, maybe_relative, now_iso, record_stage_transition, record_value_transition, resolve_project_context, run, save_status, set_project_single_select_status, upsert_issue_comment  # noqa: E402
+from common import assert_stage_transition_allowed, assert_status_transition_allowed, find_git_root, get_current_branch, get_remote_url, is_local_only_status, load_status, maybe_relative, now_iso, record_local_only, record_stage_transition, record_value_transition, resolve_project_context, run, save_status, set_project_single_select_status, upsert_issue_comment  # noqa: E402
 
 
 TARGETS = {
@@ -158,6 +158,11 @@ def main() -> int:
         raise SystemExit("Missing required change artifacts:\n- " + "\n- ".join(missing))
 
     status_path, status = load_status(project_root, args.change_id)
+    # Local degradation (#240): no gh/remote/real issue. Local archive
+    # bookkeeping still completes; staging/commit/push/close/project and
+    # the unstaged-changes refusal are remote-ceremony concerns and are
+    # skipped instead of stop-looping the driver at the last phase.
+    local_only = is_local_only_status(status)
 
     if not args.merge_snippets_only and status.get("current_stage") not in {"verify", "archive"} and status.get("status") not in {"done", "blocked"}:
         raise SystemExit("Refusing archive: change still appears in flight.")
@@ -178,7 +183,7 @@ def main() -> int:
     if not args.merge_snippets_only and status.get("archival_status") == "archived":
         raise SystemExit("Refusing archive: change is already archived.")
 
-    if not args.merge_snippets_only:
+    if not args.merge_snippets_only and not local_only:
         stage_archive_paths(project_root, specs_root, change_root)
         assert_no_unstaged_tracked_changes(project_root)
 
@@ -236,7 +241,8 @@ def main() -> int:
     status["archival_status"] = "archived"
     status["next_action"] = "Archive complete. Refresh HANDOFF.md and durable lessons if new information emerged."
     save_status(status_path, status)
-    refresh_handoff_current_state(project_root, args.change_id)
+    if not local_only:
+        refresh_handoff_current_state(project_root, args.change_id)
 
     repo = args.repo or status.get("issue_repo") or status.get("target_repo")
     issue_number = args.issue_number or status.get("issue_number")
@@ -244,7 +250,7 @@ def main() -> int:
     linked_branch = status.get("branch_name")
     commit_message = args.commit_message or f"archive(xflow): close {args.change_id}"
 
-    if repo and issue_number and linked_branch and not args.skip_doctor_precheck:
+    if repo and issue_number and linked_branch and not args.skip_doctor_precheck and not local_only:
         pre_result = run_doctor_checks(
             project_root=project_root,
             change_id=args.change_id,
@@ -257,10 +263,13 @@ def main() -> int:
             raise SystemExit("Doctor precheck failed before archive publish. Run doctor.py for details.")
 
     remote_url = None
-    if checkout_path:
-        remote_url = get_remote_url(checkout_path)
+    if checkout_path and not local_only:
+        try:
+            remote_url = get_remote_url(checkout_path)
+        except Exception:
+            remote_url = None
 
-    if linked_branch and not args.allow_detached_branch_publish:
+    if linked_branch and not args.allow_detached_branch_publish and not local_only:
         current_branch = get_current_branch(checkout_path)
         if current_branch != linked_branch:
             raise SystemExit(
@@ -268,18 +277,19 @@ def main() -> int:
                 "Switch to the linked branch or pass --allow-detached-branch-publish."
             )
 
-    stage_archive_paths(project_root, specs_root, change_root)
-    commit_result = "no staged changes"
-    if has_staged_changes(project_root):
-        run(["git", "commit", "-m", commit_message], cwd=checkout_path)
-        commit_result = commit_message
+    commit_result = "skipped_local_only" if local_only else "no staged changes"
+    if not local_only:
+        stage_archive_paths(project_root, specs_root, change_root)
+        if has_staged_changes(project_root):
+            run(["git", "commit", "-m", commit_message], cwd=checkout_path)
+            commit_result = commit_message
 
-    push_result = "skipped"
-    if args.push:
+    push_result = "skipped_local_only" if local_only else "skipped"
+    if args.push and not local_only:
         run(["git", "push"], cwd=checkout_path)
         push_result = "pushed"
 
-    project_context = resolve_project_context(repo, int(issue_number), args.project_owner, args.project_number) if repo and issue_number else None
+    project_context = resolve_project_context(repo, int(issue_number), args.project_owner, args.project_number) if repo and issue_number and not local_only else None
     project_result = None
     if repo and issue_number and project_context:
         project_result = set_project_single_select_status(
@@ -290,7 +300,7 @@ def main() -> int:
             repo,
             int(issue_number),
         )
-    elif repo and issue_number:
+    elif repo and issue_number and not local_only:
         upsert_issue_comment(
             repo,
             int(issue_number),
@@ -298,9 +308,11 @@ def main() -> int:
             "Archive completed. No GitHub Project context was provided, so Superflow recorded completion via issue comment fallback.",
         )
 
-    if repo and issue_number and args.close_issue:
+    if repo and issue_number and args.close_issue and not local_only:
         run(["gh", "issue", "close", str(issue_number), "--repo", repo], cwd=checkout_path)
 
+    if local_only:
+        record_local_only(status, [], ["archive_commit", "archive_push", "project_done", "issue_close", "handoff_refresh"])
     status["git_publish"] = {
         "commit": commit_result,
         "push": push_result,

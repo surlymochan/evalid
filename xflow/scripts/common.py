@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -197,7 +198,83 @@ def find_git_root(start: str | Path) -> Path:
 
 
 def get_remote_url(checkout_path: str | Path, remote: str = "origin") -> str:
-    return run_stdout(["git", "remote", "get-url", remote], cwd=checkout_path)
+    # Read the configured URL directly: `git remote get-url` applies
+    # insteadOf rewrites, which would hide the real owner/name (#240).
+    try:
+        return run_stdout(["git", "config", "--get", f"remote.{remote}.url"], cwd=checkout_path)
+    except Exception:
+        return run_stdout(["git", "remote", "get-url", remote], cwd=checkout_path)
+
+
+# M20 slice 3 prerequisite (evalid #240): the remote ceremony chain
+# (openissue -> set-in-progress -> archive/PR) assumes gh + an origin
+# remote + a real issue repo. In environments without them (bench cells:
+# no gh, no remote, yolo.yaml's placeholder repo) every atom hard-failed
+# and the driver resume-looped on the stop, multiplying token cost.
+# Degradation is local-only completion with the reasons recorded in
+# status.json under "remote_ceremony"; with gh + remote + a real repo
+# configured, behavior is unchanged.
+PLACEHOLDER_ISSUE_REPO = "owner/internal-tracker"
+
+
+def remote_ceremony_degradation_reasons(
+    checkout_path: str | Path | None = None,
+    repo: str | None = None,
+) -> list[str]:
+    """Reasons the remote ceremony cannot run here; empty means it can.
+
+    ``repo=None`` means "not applicable / unknown" and is not checked;
+    pass "" for an unresolved repo.
+    """
+    reasons: list[str] = []
+    if repo is not None:
+        normalized = str(repo).strip()
+        if normalized == PLACEHOLDER_ISSUE_REPO:
+            reasons.append("placeholder_issue_repo")
+        elif not normalized:
+            reasons.append("issue_repo_unresolved")
+    if shutil.which("gh") is None:
+        reasons.append("gh_not_found")
+    if checkout_path is not None:
+        try:
+            get_remote_url(checkout_path)
+        except Exception:
+            reasons.append("no_git_remote")
+    return reasons
+
+
+def is_local_only_status(status: dict[str, Any]) -> bool:
+    marker = status.get("remote_ceremony")
+    return isinstance(marker, dict) and marker.get("mode") == "local_only"
+
+
+def record_local_only(
+    status: dict[str, Any],
+    reasons: list[str],
+    skipped: list[str],
+) -> dict[str, Any]:
+    """Merge a local-only degradation record into status; returns marker."""
+    existing = status.get("remote_ceremony")
+    marker: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    merged_reasons = list(marker.get("reasons") or [])
+    for reason in reasons:
+        if reason not in merged_reasons:
+            merged_reasons.append(reason)
+    merged_skipped = list(marker.get("skipped") or [])
+    for item in skipped:
+        if item not in merged_skipped:
+            merged_skipped.append(item)
+    marker.update(
+        {
+            "mode": "local_only",
+            "degraded": True,
+            "reasons": merged_reasons,
+            "skipped": merged_skipped,
+            "recorded_at": now_iso(),
+        }
+    )
+    status["remote_ceremony"] = marker
+    return marker
 
 
 def get_current_branch(checkout_path: str | Path) -> str:

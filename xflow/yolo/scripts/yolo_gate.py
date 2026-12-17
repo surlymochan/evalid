@@ -12,7 +12,7 @@ from typing import Any
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from common import assert_stage_transition_allowed, assert_status_transition_allowed, load_status  # noqa: E402
+from common import assert_stage_transition_allowed, assert_status_transition_allowed, is_local_only_status, load_status  # noqa: E402
 from doctor import run_doctor_checks  # noqa: E402
 
 
@@ -115,6 +115,14 @@ def run_yolo_gate(project_root: str | Path, change_id: str, phase: str) -> dict[
     issue_title = status.get("issue_title") or status.get("title")
     issue_body = issue_doc_path.read_text(encoding="utf-8") if issue_doc_path.exists() else None
     checkout_exists = bool(checkout_path) and Path(checkout_path).expanduser().exists()
+    # Local degradation (#240): without gh/remote/a real repo the remote
+    # ceremony completes locally; repo/issue/doctor checks pass as
+    # warn-visible degraded instead of stop-looping the driver.
+    local_only = is_local_only_status(status)
+    local_only_detail = (
+        "remote ceremony degraded to local-only: "
+        + ", ".join((status.get("remote_ceremony") or {}).get("reasons") or [])
+    )
 
     if phase == "pre-openissue":
         stage_ok = True
@@ -155,8 +163,8 @@ def run_yolo_gate(project_root: str | Path, change_id: str, phase: str) -> dict[
     elif phase == "post-openissue":
         checks.extend(
             [
-                check("status-target-repo", bool(repo), "target_repo recorded" if repo else "target_repo missing after openissue", value=repo),
-                check("status-issue-number", bool(issue_number), "issue_number recorded" if issue_number else "issue_number missing after openissue", value=issue_number),
+                check("status-target-repo", bool(repo) or local_only, "target_repo recorded" if repo else (local_only_detail if local_only else "target_repo missing after openissue"), value=repo),
+                check("status-issue-number", bool(issue_number) or local_only, "issue_number recorded" if issue_number else (local_only_detail if local_only else "issue_number missing after openissue"), value=issue_number),
                 check("status-branch-name", bool(branch_name), "branch_name recorded" if branch_name else "branch_name missing after openissue", value=branch_name),
                 check("status-checkout-path", bool(checkout_path), "checkout_path recorded" if checkout_path else "checkout_path missing after openissue", value=checkout_path),
                 check("issue-title-present", bool(issue_title), "Issue title is present" if issue_title else "Issue title is required", value=issue_title),
@@ -183,8 +191,8 @@ def run_yolo_gate(project_root: str | Path, change_id: str, phase: str) -> dict[
             status_detail = f"status={status_value} can advance/remain active"
         checks.extend(
             [
-                check("status-target-repo", bool(repo), "target_repo recorded" if repo else "target_repo missing before exec", value=repo),
-                check("status-issue-number", bool(issue_number), "issue_number recorded" if issue_number else "issue_number missing before exec", value=issue_number),
+                check("status-target-repo", bool(repo) or local_only, "target_repo recorded" if repo else (local_only_detail if local_only else "target_repo missing before exec"), value=repo),
+                check("status-issue-number", bool(issue_number) or local_only, "issue_number recorded" if issue_number else (local_only_detail if local_only else "issue_number missing before exec"), value=issue_number),
                 check("status-branch-name", bool(branch_name), "branch_name recorded" if branch_name else "branch_name missing before exec", value=branch_name),
                 check("status-checkout-path", bool(checkout_path), "checkout_path recorded" if checkout_path else "checkout_path missing before exec", value=checkout_path),
                 check("issue-title-present", bool(issue_title), "Issue title is present" if issue_title else "Issue title is required", value=issue_title),
@@ -233,8 +241,8 @@ def run_yolo_gate(project_root: str | Path, change_id: str, phase: str) -> dict[
             status_done_detail = f"status={status_value} can advance/finalize for archive"
         checks.extend(
             [
-                check("status-target-repo", bool(repo), "target_repo recorded" if repo else "target_repo missing before archive", value=repo),
-                check("status-issue-number", bool(issue_number), "issue_number recorded" if issue_number else "issue_number missing before archive", value=issue_number),
+                check("status-target-repo", bool(repo) or local_only, "target_repo recorded" if repo else (local_only_detail if local_only else "target_repo missing before archive"), value=repo),
+                check("status-issue-number", bool(issue_number) or local_only, "issue_number recorded" if issue_number else (local_only_detail if local_only else "issue_number missing before archive"), value=issue_number),
                 check("status-branch-name", bool(branch_name), "branch_name recorded" if branch_name else "branch_name missing before archive", value=branch_name),
                 check("status-checkout-path", bool(checkout_path), "checkout_path recorded" if checkout_path else "checkout_path missing before archive", value=checkout_path),
                 check(
@@ -255,7 +263,17 @@ def run_yolo_gate(project_root: str | Path, change_id: str, phase: str) -> dict[
 
     doctor_phases = {"post-openissue", "pre-exec", "pre-archive"}
     doctor_should_run = phase in doctor_phases and all([repo, issue_number, branch_name, checkout_path])
-    if doctor_should_run:
+    if phase in doctor_phases and local_only:
+        checks.append(
+            check(
+                "remote-ceremony-local-only",
+                False,
+                local_only_detail + "; doctor remote checks skipped",
+                severity="warn",
+                value=status.get("remote_ceremony"),
+            )
+        )
+    elif doctor_should_run:
         doctor_result = run_doctor_checks(
             project_root=project_root_path,
             change_id=change_id,

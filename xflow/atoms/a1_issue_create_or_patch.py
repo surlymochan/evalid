@@ -45,7 +45,9 @@ def main():
         if status_path.exists():
             try:
                 status = json.loads(status_path.read_text())
-                if status.get("issue_number") and status.get("branch_name") and status.get("checkout_path"):
+                marker = status.get("remote_ceremony")
+                local_only = isinstance(marker, dict) and marker.get("mode") == "local_only"
+                if status.get("branch_name") and status.get("checkout_path") and (status.get("issue_number") or local_only):
                     if not issue_path.exists():
                         ensure_issue_doc(project_root, change_id)
                     if not issue_path.exists():
@@ -53,7 +55,7 @@ def main():
                     print(json.dumps({
                         "ok": True,
                         "skipped": True,
-                        "reason": "issue_already_prepared",
+                        "reason": "issue_already_prepared_local_only" if local_only else "issue_already_prepared",
                         "issue_number": status.get("issue_number"),
                         "branch_name": status.get("branch_name"),
                         "checkout_path": status.get("checkout_path"),
