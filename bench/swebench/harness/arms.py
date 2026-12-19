@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -101,6 +102,15 @@ def pi_events_usage(path: Path) -> dict:
     return u
 
 
+# Outer grace past run_pi's own --timeout before arms kills the process
+# group. run_pi's deadline is only checked after a stdout line arrives, so
+# a silently hung model endpoint never trips it (#242: 4 pi children, 60
+# min, zero output, whole cells held their jobs slots until killed by
+# hand). The grace covers run_pi's own timeout path (SIGTERM + up to 10s
+# + record write) so the outer kill only fires when run_pi itself is stuck.
+RUN_PI_GRACE_S = 60
+
+
 def run_pi(task_id: str, workdir: Path, prompt: str, events: Path, timeout: int, env_extra: dict | None = None,
            label: str = "agent") -> dict:
     events.mkdir(parents=True, exist_ok=True)
@@ -110,19 +120,38 @@ def run_pi(task_id: str, workdir: Path, prompt: str, events: Path, timeout: int,
     env.pop("VIRTUAL_ENV", None)
     env.update(env_extra or {})
     t0 = time.time()
-    p = subprocess.run([RUN_PI, "--task-id", task_id, "--rw", "--workdir", str(workdir), "--timeout", str(int(timeout)),
-                        "--effort", "high", "--prompt-file", str(pf)],
-                       env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+    p = subprocess.Popen([RUN_PI, "--task-id", task_id, "--rw", "--workdir", str(workdir),
+                          "--timeout", str(int(timeout)), "--effort", "high", "--prompt-file", str(pf)],
+                         env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    timed_out = False
+    try:
+        stdout, stderr = p.communicate(timeout=int(timeout) + RUN_PI_GRACE_S)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            stdout, stderr = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            stdout, stderr = p.communicate()
     wall = time.time() - t0
     rec = None
-    for line in reversed(p.stdout.strip().splitlines()):
+    for line in reversed((stdout or "").strip().splitlines()):
         try:
             rec = json.loads(line)
             break
         except Exception:
             continue
-    (events / f"{label}-run_pi.stderr.txt").write_text(p.stderr[-5000:])
-    out = {"label": label, "rc": p.returncode, "wall_s": round(wall, 1), "record": rec}
+    (events / f"{label}-run_pi.stderr.txt").write_text((stderr or "")[-5000:])
+    out = {"label": label, "rc": 124 if timed_out else p.returncode,
+           "wall_s": round(wall, 1), "record": rec, "timed_out": timed_out}
     if rec and rec.get("events_file"):
         src = Path(rec["events_file"])
         if src.exists():
