@@ -369,6 +369,12 @@ def arm_openswarm(inst, repo, venv, events, tid):
     budget_min = max(1, int(remaining // 60) - 1)
     home = events / "openswarm-home"
     home.mkdir(exist_ok=True)
+    # openswarm's default pi policy requires its isolated launcher; the bench
+    # routes the pi backend through pi_shim.sh -> RUN_PI instead, so the
+    # per-cell OPENSWARM_HOME opts out of isolation (else the executor is
+    # unroutable and the arm silently records empty diffs, as in M19).
+    (home / "policy.local.json").write_text(json.dumps(
+        {"pi": {"require_isolation": False, "provider": None, "default_model": None}}))
     shim = Path(__file__).resolve().parent / "pi_shim.sh"
     # SHIM_TIMEOUT must stay below the openswarm budget (see shim_timeout_s):
     # a timeout of budget or more lets openswarm kill the shim before run_pi
