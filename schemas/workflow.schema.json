@@ -44,6 +44,11 @@
             "type": "boolean",
             "description": "M4 lite fast track: skip this whole phase when the run has input.lite=true (spec ritual only; the verification spine never carries this flag)"
           },
+          "turn_budget": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "M21 slice 1 (evalid #246): driver-turn budget for this phase. The executor counts phase entries (one per workflow invocation/resume) against the cap; exceeding it logs budget_exceeded and auto-advances (gate stops become advance-with-warning, ceremony atoms are skipped) instead of stop-looping. Verification-spine atom failures (I6/J1/J6) and human gates never auto-advance."
+          },
           "condition": {
             "type": "object",
             "description": "Skip phase unless condition met",
@@ -63,6 +68,10 @@
                 "lite_skip": {
                   "type": "boolean",
                   "description": "M4 lite fast track: skip this atom when the run has input.lite=true (spec ritual atoms only; a deterministic gate on a lite-skipped atom passes with verdict lite_skipped)"
+                },
+                "skip_when_local_only": {
+                  "type": "boolean",
+                  "description": "M21 slice 1 (evalid #246): remote-ceremony atom. Skip (atom_skipped, reason remote_unavailable) when gh or the git remote is unavailable, or when the phase turn budget is exceeded; the executor synthesizes the local-only status bookkeeping the atom would have recorded."
                 },
                 "parallel_group": { "type": "string" },
                 "parallel_weight": { "type": "integer", "minimum": 1, "maximum": 16 }

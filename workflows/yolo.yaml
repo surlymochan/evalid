@@ -2,13 +2,16 @@ name: yolo
 version: 1
 description: >
   Lightweight delivery workflow for backend, docs, infra, and small UI changes.
-  Does not require an HTTP server. GitHub CLI (gh) required.
+  Does not require an HTTP server. GitHub CLI (gh) is optional: without gh
+  or a git remote the remote-ceremony atoms (A1/A2/A4/A5/A6 and the archive
+  K6/K3/K4 writes) are conditionally skipped by the executor and the run
+  completes local-only (M21 slice 1, evalid #246).
   All gate checks route through E6.gate.local_precheck (yolo_gate.py) — single source of truth.
 track: lite
 requires:
   agentos_bin: true
   agentos_http: false
-  gh: true
+  gh: false
   pencil: false
 
 phases:
@@ -117,6 +120,10 @@ phases:
     label: "18 · Plan"
     catalog_ref: 18
     required: true
+    # M21 slice 1 (#246): driver-turn budget. Executor counts phase entries
+    # (one per workflow invocation / resume) against this cap; exceeding it
+    # logs budget_exceeded and auto-advances instead of stop-looping.
+    turn_budget: 6
     atoms:
       - id: B3.status.transition
         with: { to_stage: "plan" }
@@ -153,10 +160,16 @@ phases:
     label: "19 · Open issue + branch"
     catalog_ref: 19
     required: true
+    turn_budget: 3
     atoms:
+      # M21 slice 1 (#246): remote ceremony — skipped by the executor when
+      # gh or the git remote is unavailable (atom_skipped, local-only
+      # status bookkeeping synthesized); only the local status write runs.
       - id: A1.issue.create_or_patch
+        skip_when_local_only: true
         with: { repo: "owner/internal-tracker" }
       - id: A2.branch.create_and_link
+        skip_when_local_only: true
       - id: B2b.status.write
         with:
           fields:
@@ -174,8 +187,10 @@ phases:
     label: "20 · Set issue in progress"
     catalog_ref: 20
     required: true
+    turn_budget: 2
     atoms:
       - id: A4.project.set_status
+        skip_when_local_only: true
         with: { target_status: "In Progress" }
       - id: A3.repo.doctor
     gate:
@@ -220,6 +235,9 @@ phases:
     label: "23 · Verify consistency"
     catalog_ref: 23
     required: true
+    # Budget caps gate stop-loops only: J1/J6 atom failures never
+    # auto-advance (verification spine, M21 #246).
+    turn_budget: 4
     atoms:
       - id: J1.tests.run
       # M4 lite fast track (evalid #97): J4a/J4b are spec ritual — a `--lite`
@@ -248,15 +266,25 @@ phases:
     label: "27 · Archive"
     catalog_ref: 27
     required: true
+    turn_budget: 3
     atoms:
       - id: K1.artifacts.complete_check
+      # M21 slice 1 (#246) archive slimming: without gh/remote, archive is
+      # K1 completeness + local status close-out only. K6/K3/K4 (AHA /
+      # handoff / lesson writes with no consumer in a local-only cell) and
+      # A5/A6 (commit/push/close/PR) are conditionally skipped.
       - id: K6.aha.merge
+        skip_when_local_only: true
       - id: K3.handoff.refresh
+        skip_when_local_only: true
       - id: K4.mem.lesson_persist
+        skip_when_local_only: true
         with: { lesson: "${input.lesson_summary}" }
       - id: A5.archive.commit_push_close
+        skip_when_local_only: true
         with: { push: true, close_issue: true }
       - id: A6.pr.create
+        skip_when_local_only: true
     artifacts:
       - { path: "specs/changes/${change_id}/status.json", optional: false }
       - { path: "specs/changes/${change_id}/spec_delta_review.json", optional: false }

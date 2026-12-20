@@ -72,6 +72,20 @@ pass that writes the plan also writes the failing test, so `tdd-red` only
 runs and seals it — no second exploration pass, and the issue/branch
 ceremony no longer sits between planning and the red proof.
 
+Ceremony compression (M21 slice 1, #246): without `gh` or a git remote,
+the executor conditionally skips the remote-ceremony atoms — A1/A2 in
+`openissue`, A4 in `set-in-progress`, and K6/K3/K4/A5/A6 in `archive`
+(archive slimming: K1 completeness + local status close-out only) — and
+records `remote_ceremony.mode: local_only` in status.json. Do not retry
+those steps manually in a local-only cell; there is no remote to reach.
+Each ceremony/plan/verify phase also carries a driver-turn budget
+(`turn_budget` in the YAML: openissue ≤3, set-in-progress ≤2, archive
+≤3, verify-consistency ≤4, plan ≤6). The executor counts phase entries
+across resumes and prints the attempt at phase start; exceeding the
+budget logs `budget_exceeded` and auto-advances instead of stop-looping
+on the same gate. The verification spine (I6/J1/J6) and the `execute`
+human gate never auto-advance.
+
 In `verify-consistency`, run the deterministic gates first. The J6 proof
 (`specs/changes/${CHANGE_ID}/cr/review-0.json`) carries a `seal_partition`:
 files whose bytes still match the green proof's sealed hashes

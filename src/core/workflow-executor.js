@@ -19,6 +19,21 @@
  * `phase_skipped` / `atom_skipped` with reason `lite_track`, and a
  * deterministic gate whose gate atom is lite-skipped passes with verdict
  * `lite_skipped` instead of re-running the spec check.
+ *
+ * M21 slice 1 (evalid #246): ceremony compression + phase turn budgets.
+ * Atoms marked `skip_when_local_only: true` (A1/A2/A4/A5/A6 plus archive
+ * K6/K3/K4) are conditionally skipped when gh or the git remote is
+ * unavailable — the executor probes once per run, logs `atom_skipped`
+ * with reason `remote_unavailable`, and synthesizes the local-only
+ * status bookkeeping (remote_ceremony marker, branch/checkout, archive
+ * close-out) so downstream E6 gates still see a complete local record.
+ * Phases may declare `turn_budget`: the executor counts phase entries
+ * (one per workflow invocation/resume, persisted in workflow state)
+ * against the cap and prints the budget for the driver at phase start.
+ * Exceeding it logs `budget_exceeded` and auto-advances — ceremony atoms
+ * are skipped and gate stops become advance-with-warning — instead of
+ * stop-looping on the same gate. Verification-spine atom failures
+ * (I6/J1/J6) and human gates (execute) never auto-advance.
  */
 
 import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync } from 'fs';
@@ -39,6 +54,57 @@ function tail(value, maxChars = 4000) {
   const text = String(value);
   if (!text) return null;
   return text.length > maxChars ? text.slice(-maxChars) : text;
+}
+
+// Verification spine (M21 #246): these atoms' failures are never
+// auto-advanced past, even when a phase turn budget is exceeded.
+const SPINE_ATOM_PREFIXES = ['I6', 'J1.', 'J6.'];
+
+export function isSpineAtom(atomId) {
+  return SPINE_ATOM_PREFIXES.some((prefix) => String(atomId || '').startsWith(prefix));
+}
+
+/**
+ * Probe whether the remote ceremony (gh issue/branch/project/PR chain)
+ * can run here. Local-only when gh is missing, the project has no git
+ * remote, a previous phase already recorded local-only degradation, or
+ * the caller explicitly passes input.remote_available=false (the
+ * explicit true form forces the remote path, e.g. mock-atom tests).
+ */
+export function detectRemoteCeremony({ projectRoot, input = {}, status = null } = {}) {
+  if (input?.remote_available === true) {
+    return { available: true, local_only: false, reasons: [], source: 'input' };
+  }
+  const reasons = [];
+  if (input?.remote_available === false) {
+    reasons.push('remote_unavailable_input');
+  }
+  const marker = status?.remote_ceremony;
+  if (marker && typeof marker === 'object' && marker.mode === 'local_only') {
+    for (const reason of marker.reasons || []) {
+      if (!reasons.includes(reason)) reasons.push(reason);
+    }
+    if (reasons.length === 0) reasons.push('status_local_only');
+    return { available: false, local_only: true, reasons, source: 'status' };
+  }
+  if (reasons.length > 0) {
+    return { available: false, local_only: true, reasons, source: 'input' };
+  }
+  const gh = spawnSync('which', ['gh'], { encoding: 'utf8' });
+  if (gh.status !== 0) reasons.push('gh_not_found');
+  const remote = spawnSync('git', ['config', '--get', 'remote.origin.url'], {
+    cwd: projectRoot || process.cwd(),
+    encoding: 'utf8',
+  });
+  if (remote.status !== 0 || !String(remote.stdout || '').trim()) {
+    reasons.push('no_git_remote');
+  }
+  return {
+    available: reasons.length === 0,
+    local_only: reasons.length > 0,
+    reasons,
+    source: 'probe',
+  };
 }
 
 export class WorkflowExecutor {
@@ -70,6 +136,7 @@ export class WorkflowExecutor {
       currentPhaseTokens: null,
       workflowStartedAtMs: null,
       costReport: null,
+      remoteCeremony: null,
     };
   }
 
@@ -84,6 +151,118 @@ export class WorkflowExecutor {
   // in the workflow_started / workflow_completed events.
   isLiteFastTrack() {
     return this.input?.lite === true;
+  }
+
+  // M21 slice 1 (#246): probe gh + git remote once per run; the verdict
+  // drives conditional ceremony-atom skips for every phase.
+  remoteCeremonyState() {
+    if (!this.runtime.remoteCeremony) {
+      this.runtime.remoteCeremony = detectRemoteCeremony({
+        projectRoot: this.projectRoot,
+        input: this.input,
+        status: this.readChangeStatus(),
+      });
+    }
+    return this.runtime.remoteCeremony;
+  }
+
+  readChangeStatus() {
+    if (!this.changeStatusFile || !existsSync(this.changeStatusFile)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(this.changeStatusFile, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  phaseTurnBudget(phase) {
+    const budget = phase?.turn_budget;
+    return Number.isInteger(budget) && budget > 0 ? budget : null;
+  }
+
+  /**
+   * Local-only status bookkeeping for skipped ceremony atoms (M21 #246).
+   * Mirrors what the Python local-degradation paths recorded (#240) so E6
+   * gates and later phases see branch/checkout/marker/archive fields
+   * without invoking A1/A2/A4/A5/A6 at all. Best-effort: bookkeeping
+   * must never fail the run; the gate remains the arbiter.
+   */
+  applyLocalCeremonyBookkeeping(phase, skippedAtomIds, reasons) {
+    if (!this.changeId || !this.changeStatusFile) return;
+    try {
+      const status = this.readChangeStatus() || {};
+      const marker = status.remote_ceremony && typeof status.remote_ceremony === 'object'
+        ? { ...status.remote_ceremony }
+        : {};
+      const mergedReasons = [...(marker.reasons || [])];
+      for (const reason of reasons || []) {
+        if (!mergedReasons.includes(reason)) mergedReasons.push(reason);
+      }
+      const mergedSkipped = [...(marker.skipped || [])];
+      for (const atomId of skippedAtomIds || []) {
+        if (!mergedSkipped.includes(atomId)) mergedSkipped.push(atomId);
+      }
+      status.remote_ceremony = {
+        ...marker,
+        mode: 'local_only',
+        degraded: true,
+        reasons: mergedReasons,
+        skipped: mergedSkipped,
+        recorded_at: new Date().toISOString(),
+      };
+      if (!status.branch_name) {
+        const branch = spawnSync('git', ['branch', '--show-current'], {
+          cwd: this.projectRoot, encoding: 'utf8',
+        });
+        status.branch_name = String(branch.stdout || '').trim() || `local-${this.changeId}`;
+      }
+      if (!status.checkout_path) status.checkout_path = this.projectRoot;
+      const title = status.issue_title || status.title || this.input?.title || this.changeId;
+      if (!status.issue_title) status.issue_title = title;
+      if (status.target_repo === 'owner/internal-tracker') status.target_repo = null;
+      if (status.issue_repo === 'owner/internal-tracker') status.issue_repo = null;
+
+      // issue.md is a gate artifact in every ceremony phase; scaffold a
+      // minimal local record if the driver never wrote one.
+      const changeRoot = dirname(this.changeStatusFile);
+      mkdirSync(changeRoot, { recursive: true });
+      const issuePath = resolve(changeRoot, 'issue.md');
+      if (!existsSync(issuePath)) {
+        writeFileSync(
+          issuePath,
+          `# ${title}\n\nLocal-only change \`${this.changeId}\` (remote ceremony skipped: ${mergedReasons.join(', ') || 'local_only'}).\n`,
+          'utf8',
+        );
+      }
+
+      if (phase.id === 'openissue') {
+        status.status = 'active';
+        status.archival_status = status.archival_status || 'not_ready';
+        status.next_action = 'Continue locally; remote issue/branch ceremony was skipped (see remote_ceremony in status.json).';
+      } else if (phase.id === 'set-in-progress') {
+        status.status = 'active';
+        status.current_stage = 'tdd';
+        status.verification_status = status.verification_status === 'passed'
+          ? status.verification_status
+          : 'running';
+        status.execution_started = true;
+        status.next_action = 'Implement locally, then verify and archive.';
+      } else if (phase.id === 'archive') {
+        status.current_stage = 'archive';
+        if (status.status !== 'blocked') status.status = 'done';
+        status.archival_status = 'archived';
+        status.git_publish = {
+          commit: 'skipped_local_only',
+          push: 'skipped_local_only',
+          remote_url: null,
+        };
+        status.next_action = 'Archive complete (local-only; remote publish/PR skipped).';
+      }
+      writeFileSync(this.changeStatusFile, JSON.stringify(status, null, 2));
+    } catch {
+      // Gate checks surface any real bookkeeping gap.
+    }
   }
 
   // ─── Phase cost accounting ─────────────────────────────────────────────
@@ -169,6 +348,8 @@ export class WorkflowExecutor {
       resume_from_phase: state.last_completed_phase || null,
       rerun_phase: rerunRequest?.phase_id || null,
       rerun_atom: rerunRequest?.atom_id || null,
+      // M21 slice 1 (#246): gh/remote probe verdict for ceremony skips.
+      remote_ceremony: this.remoteCeremonyState(),
     });
 
     if (rerunRequest?.phase_id) {
@@ -250,6 +431,47 @@ export class WorkflowExecutor {
         continue;
       }
 
+      // M21 slice 1 (#246): phase turn budget. One attempt per workflow
+      // invocation entering the phase (resumes included), persisted in
+      // workflow state so a stop-loop across driver turns is visible to
+      // the executor, not just to the driver. The budget line is printed
+      // for the driver; exceeding it logs budget_exceeded and switches
+      // this phase to auto-advance (ceremony atoms skipped, gate stops
+      // become advance-with-warning) below.
+      const turnBudget = this.phaseTurnBudget(phase);
+      let phaseAttempt = null;
+      let budgetExceeded = false;
+      if (turnBudget) {
+        state.phase_attempts = { ...(state.phase_attempts || {}) };
+        phaseAttempt = (state.phase_attempts[phase.id] || 0) + 1;
+        state.phase_attempts[phase.id] = phaseAttempt;
+        budgetExceeded = phaseAttempt > turnBudget;
+        this.saveState(state);
+        console.log(
+          `  Turn budget: phase "${phase.id}" ≤${turnBudget} driver turns `
+          + `(attempt ${phaseAttempt}/${turnBudget})`
+          + (budgetExceeded
+            ? ' — budget_exceeded: auto-advancing, do not retry the same gate'
+            : ''),
+        );
+        if (budgetExceeded) {
+          await this.logExecutionEvent('budget_exceeded', {
+            workflow_run_id: this.runtime.workflowRunId,
+            workflow: this.workflow.name,
+            track: this.workflow.track,
+            phase_id: phase.id,
+            phase_label: phase.label || null,
+            phase_index: i,
+            turn_budget: turnBudget,
+            phase_attempt: phaseAttempt,
+            action: 'auto_advance',
+            change_id: this.changeId || null,
+            mission_id: this.runtime.missionId || null,
+            workflow_integrity_digest: this.workflowManifest.digest,
+          });
+        }
+      }
+
       // Preconditions
       if (phase.preconditions?.length > 0) {
         const precondOk = this.checkPreconditions(phase.preconditions);
@@ -270,6 +492,17 @@ export class WorkflowExecutor {
         ? (phase.atoms || []).filter((atomRef) => atomRef.id === rerunRequest.atom_id)
         : (phase.atoms || []);
       const runnableAtoms = [];
+      // M21 slice 1 (#246): ceremony atoms skip when the remote ceremony
+      // cannot run here (no gh / no remote) or the phase turn budget is
+      // exceeded. Local bookkeeping is synthesized once, before any
+      // remaining atom (doctor/status write) reads status.json.
+      const ceremony = this.remoteCeremonyState();
+      const ceremonySkippedIds = atomsToRun
+        .filter((atomRef) => atomRef.skip_when_local_only
+          && !(atomRef.lite_skip && this.isLiteFastTrack())
+          && (ceremony.local_only || budgetExceeded))
+        .map((atomRef) => atomRef.id);
+      let ceremonyBookkeepingApplied = false;
       for (const atomRef of atomsToRun) {
         if (atomRef.lite_skip && this.isLiteFastTrack()) {
           console.log(`  ↷ Skipping atom (lite fast track): ${atomRef.id}`);
@@ -281,6 +514,34 @@ export class WorkflowExecutor {
             phase_label: phase.label || null,
             atom_id: atomRef.id,
             reason: 'lite_track',
+            change_id: this.changeId || null,
+            mission_id: this.runtime.missionId || null,
+            workflow_integrity_digest: this.workflowManifest.digest,
+          });
+          continue;
+        }
+        if (ceremonySkippedIds.includes(atomRef.id)) {
+          const reason = ceremony.local_only ? 'remote_unavailable' : 'budget_exceeded';
+          console.log(`  ↷ Skipping atom (${reason}): ${atomRef.id}`);
+          if (!ceremonyBookkeepingApplied) {
+            this.applyLocalCeremonyBookkeeping(
+              phase,
+              ceremonySkippedIds,
+              ceremony.local_only ? ceremony.reasons : ['budget_exceeded'],
+            );
+            ceremonyBookkeepingApplied = true;
+          }
+          await this.logExecutionEvent('atom_skipped', {
+            workflow_run_id: this.runtime.workflowRunId,
+            workflow: this.workflow.name,
+            track: this.workflow.track,
+            phase_id: phase.id,
+            phase_label: phase.label || null,
+            atom_id: atomRef.id,
+            reason,
+            reasons: ceremony.local_only ? ceremony.reasons : ['budget_exceeded'],
+            turn_budget: turnBudget,
+            phase_attempt: phaseAttempt,
             change_id: this.changeId || null,
             mission_id: this.runtime.missionId || null,
             workflow_integrity_digest: this.workflowManifest.digest,
@@ -302,9 +563,15 @@ export class WorkflowExecutor {
             if (!result.ok) {
               console.error(`  ✗ Atom ${atomRef.id} failed`);
               if (phase.gate?.on_fail === 'stop') {
-                this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
-                this.fail(phase, 'atom_failed', atomRef.id);
-                return;
+                // M21 #246: budget-exceeded auto-advance never bypasses
+                // the verification spine (I6/J1/J6) or a human gate.
+                if (budgetExceeded && !isSpineAtom(atomRef.id) && phase.gate?.type !== 'human') {
+                  console.warn(`  ⚠ budget_exceeded: advancing past failed atom ${atomRef.id} in phase "${phase.id}"`);
+                } else {
+                  this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+                  this.fail(phase, 'atom_failed', atomRef.id);
+                  return;
+                }
               }
             } else {
               console.log(`  ✓ Atom ${atomRef.id}`);
@@ -325,13 +592,21 @@ export class WorkflowExecutor {
         status: gateResult.status || null,
         verdict: gateResult.verdict || null,
         gate_type: phase.gate?.type || 'skip',
+        turn_budget: turnBudget,
+        phase_attempt: phaseAttempt,
+        budget_exceeded: budgetExceeded,
         change_id: this.changeId || null,
         mission_id: this.runtime.missionId || null,
         workflow_integrity_digest: this.workflowManifest.digest,
       });
       if (!gateResult.ok) {
         const onFail = phase.gate?.on_fail || 'stop';
-        if (onFail === 'stop') {
+        if (onFail === 'stop' && budgetExceeded && phase.gate?.type !== 'human') {
+          // M21 #246: turn budget exceeded — auto-advance with the
+          // budget_exceeded event already logged, instead of another
+          // stop/resume loop on the same gate. Human gates excluded.
+          console.warn(`  ⚠ budget_exceeded: gate soft-failed, auto-advancing phase "${phase.id}": ${JSON.stringify(gateResult)}`);
+        } else if (onFail === 'stop') {
           this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
           this.fail(phase, 'gate_failed', JSON.stringify(gateResult));
           return;
@@ -362,6 +637,9 @@ export class WorkflowExecutor {
         mission_id: this.runtime.missionId || null,
         workflow_integrity_digest: this.workflowManifest.digest,
         duration_ms: phaseCost.duration_ms,
+        turn_budget: turnBudget,
+        phase_attempt: phaseAttempt,
+        budget_exceeded: budgetExceeded,
         cost: phaseCost,
       });
     }
