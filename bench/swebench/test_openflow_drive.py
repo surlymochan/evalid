@@ -36,6 +36,20 @@ class OpenflowDrivePrompt(unittest.TestCase):
         self.assertIn('--tdd-green-command "{test_cmd}"', prompt)
         self.assertIn("resume", prompt)
 
+    def test_prompt_carries_outside_workflow_discipline(self):
+        # M21 slice 3a (#248): slice-2 small matrix outside-workflow was
+        # 60/131 turns — 41 pre-goal exploration, 8 fixed suffix. The
+        # prompt must carry the budget, batching, help ban, gate ack,
+        # and stop-at-completion that compress both ends.
+        prompt = _drive_prompt()
+        self.assertIn("pre-workflow budget of 4 turns", prompt)
+        self.assertIn("at least 3", prompt)
+        self.assertIn("parallel", prompt)
+        self.assertIn("xflow gate ack <phase>", prompt)
+        self.assertIn("Never run `xflow --help`", prompt)
+        self.assertIn("stop immediately", prompt)
+        self.assertIn("no git diff/status", prompt)
+
     def test_arm_uses_drive_prompt_with_tdd_command(self):
         src = ARMS.read_text()
         self.assertIn("OPENFLOW_DRIVE.format(test_cmd=E.tdd_command(inst, venv))", src)

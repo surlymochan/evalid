@@ -234,11 +234,16 @@ AGENTS_MD = """# OpenFlow project entry
 
 Use openflow as the workflow source of truth. The tooling matrix for this install is `{matrix}`
 (Generic CLI Agent row: `xflow assess --json`).
-Start by running `xflow goal set "<project direction>" --project-root .` and
-`xflow workflow validate yolo --project-root .`, then go straight to planning.
-Do not run `xflow guide`, `xflow doctor`, or `xflow goal audit` up front: they are
-diagnostics for when setup looks wrong, not startup steps (M18 #224: the old
-five-command startup cost five round trips and five output reads before any work).
+Start by running `xflow goal set "<project direction>" --project-root .` in the
+same first turn as your first reproduction/location calls, then go straight to
+the failing test and the first workflow run: pre-workflow exploration is
+budgeted at 4 turns total (M21 slice 3a, #248: goal-before exploration was
+41 of 60 outside-workflow turns in the slice-2 small matrix).
+Do not run `xflow guide`, `xflow doctor`, `xflow goal audit`, any
+`xflow ... --help`, or read `.as-xflow/config.json` / pending-gates files:
+they are diagnostics for when setup looks wrong, not startup steps (M18 #224:
+the old five-command startup cost five round trips and five output reads
+before any work; --help/config archaeology appeared in 4/4 slice-2 cells).
 For implementation, use `xflow:plan` first, then `xflow:yolo` or `xflow:corps`
 without re-planning. Drive the workflow with the executor, one invocation
 per gate stop: `xflow workflow run yolo --title "<issue title>" --change-type backend
@@ -258,17 +263,42 @@ Skill entry docs from this install: `{skills}`.
 # third found it late, then stopped at tdd-red for a missing
 # --tdd-red-command and hand-edited instead of resuming. Named phase
 # coverage was 1/3 cells. Inline the exact commands here.
-OPENFLOW_DRIVE = """Drive this change through the installed workflow tool, in this order:
-1. `xflow goal set "<one-line direction>" --project-root .`
-2. Write the failing test first (tdd-red seals it), then start the workflow:
+#
+# M21 slice 3a (#248): the sequence alone left pre-workflow exploration
+# unbounded. Slice-2 small matrix (phases-m21-small, 4 cells): outside-
+# workflow was 60/131 turns, of which 52 were the prefix before the first
+# phase_started and 41 of those were exploration before `goal set`
+# (serial sed paging, one grep variant / one repro hypothesis per turn,
+# --help/config archaeology in 4/4 cells); the other 8 were the fixed
+# 2-turn suffix (git diff/status + summary) after workflow completion.
+# Deep pre-exploration also duplicates the execute phase's own reading.
+# So the prompt now carries a pre-workflow turn budget, parallel-batch
+# discipline, the exact gate-ack command, and stop-at-completion.
+OPENFLOW_DRIVE = """Drive this change through the installed workflow tool, with a
+pre-workflow budget of 4 turns total (every extra turn re-reads the whole
+context; deep exploration belongs in the execute phase, done once):
+Turn 1 (batch all independent calls in parallel): `xflow goal set
+"<one-line direction>" --project-root .`, a reproduction of the issue, and
+targeted greps for the implicated code (combine patterns with | in one
+grep; read a whole function/section in one call, never page a file with
+serial sed ranges across turns). Exploration turns must carry at least 3
+independent parallel calls each.
+Turn 2: write the failing test first (tdd-red seals it) in a new test file,
+batching any last location reads in parallel. Do not hand-edit source yet.
+Turn 3: start the workflow:
    `xflow workflow run yolo --title "<issue title>" --change-type backend --tdd-red-command "{test_cmd}" --tdd-green-command "{test_cmd}"`
    (replace <test file> with the test file you wrote; both tdd flags are
    required, without them the run stops at tdd-red.)
-3. The workflow stops at gate boundaries. At each stop, do that phase's
-   work, then re-run the exact same `xflow workflow run yolo ...` command
-   to resume. Do not hand-edit source before the first workflow run, and
-   do not abandon the workflow after a stop: resume it until it completes
-   or a stop tells you a human gate is pending."""
+Then: the workflow stops at gate boundaries. At each stop, do that phase's
+work, then re-run the exact same `xflow workflow run yolo ...` command to
+resume. If a stop says a human gate is pending, run
+`xflow gate ack <phase>` (e.g. `xflow gate ack execute`) and resume the
+same command. Never run `xflow --help`, `xflow gate --help`,
+`xflow workflow --help`, or read `.as-xflow/config.json` /
+`.as-xflow/pending-gates/*` — the commands above are the whole interface.
+Do not abandon the workflow after a stop: resume it until it completes.
+When the workflow completes, stop immediately: no git diff/status
+verification turn, final message at most 3 lines."""
 
 
 def arm_openflow(inst, repo, venv, events, tid):
