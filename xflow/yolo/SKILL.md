@@ -26,6 +26,21 @@ Drive the run with one `workflow run` invocation per gate stop. Do not
 step atoms one by one: every atom-by-atom round trip re-reads the whole
 context, and the executor already runs each phase's atoms in one pass.
 
+Driver turn discipline (M21 slice 3a, #248): pre-workflow exploration is
+budgeted at 4 turns total — first turn batches `goal set` with the
+reproduction and targeted greps in parallel, then the failing test, then
+the first `workflow run`. Exploration turns carry at least 3 independent
+parallel calls; read a whole function/section in one call instead of
+paging a file with serial ranges across turns, and combine grep patterns
+in one call. Deep exploration belongs in the execute phase, done once —
+pre-workflow deep reading duplicates it. Never spend turns on
+`xflow ... --help` or reading `.as-xflow/config.json` / pending-gates
+files; a human-gate stop is cleared with `xflow gate ack <phase>` and the
+same resume command. When the workflow completes, stop: no diff/status
+verification turn, final summary at most 3 lines. (Evidence: slice-2
+small matrix outside-workflow was 60/131 turns, 41 of them exploration
+before `goal set`.)
+
 When `--change-id` is omitted and the current branch cannot provide one
 (e.g. `main`), the run derives the change id from `--title` and prints it;
 pass `--change-id` explicitly to override.
