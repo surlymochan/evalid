@@ -434,7 +434,10 @@ describe('Yolo workflow e2e', () => {
         registry: fixture.registry,
         projectRoot,
         changeId: 'chg-yolo-archive-e2e',
-        input: { lesson_summary: 'archive e2e lesson' },
+        // M21 #246: this fixture exercises the remote publish path, so
+        // declare the remote ceremony available (the tmp project has no
+        // git remote and would otherwise conditionally skip A5/A6/K*).
+        input: { lesson_summary: 'archive e2e lesson', remote_available: true },
       });
 
       await executor.run();
