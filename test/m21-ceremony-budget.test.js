@@ -8,7 +8,7 @@ import { WorkflowExecutor, detectRemoteCeremony, isSpineAtom } from '../src/core
 
 // M21 slice 1 (#246): ceremony phase conditional skip (no gh / no remote
 // skips A1/A2/A4/A5/A6, archive slims to K1 + local close-out) and phase
-// turn budgets (openissue ≤3, set-in-progress ≤2, archive ≤3, verify ≤4,
+// turn budgets (openissue ≤3, set-in-progress ≤2, archive ≤3, verify ≤3,
 // plan ≤6; exceeding logs budget_exceeded and auto-advances). The
 // verification spine (I6/J1/J6) and the execute human gate never move.
 
@@ -31,9 +31,15 @@ describe('yolo.yaml ceremony + budget wiring (M21 #246)', () => {
     assert.equal(byId.get('plan').turn_budget, 6);
     assert.equal(byId.get('openissue').turn_budget, 3);
     assert.equal(byId.get('set-in-progress').turn_budget, 2);
-    assert.equal(byId.get('verify-consistency').turn_budget, 4);
+    // M22 slice 1 (#255): verify tightened 4 -> 3, execute/tdd-green
+    // gained fail-loud budgets (see m22-phase-budget.test.js).
+    assert.equal(byId.get('verify-consistency').turn_budget, 3);
     assert.equal(byId.get('archive').turn_budget, 3);
-    assert.equal(byId.get('execute').turn_budget, undefined, 'execute has no turn budget');
+    assert.equal(byId.get('execute').turn_budget, 6);
+    assert.equal(byId.get('execute').budget_action, 'fail_loud');
+    assert.equal(byId.get('tdd-green').turn_budget, 3);
+    assert.equal(byId.get('tdd-green').budget_action, 'fail_loud');
+    assert.equal(byId.get('verify-consistency').budget_action, 'fail_loud');
     assert.equal(byId.get('execute').gate.type, 'human', 'execute human gate stays');
 
     const atomById = new Map();

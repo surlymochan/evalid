@@ -102,13 +102,24 @@ the executor conditionally skips the remote-ceremony atoms — A1/A2 in
 (archive slimming: K1 completeness + local status close-out only) — and
 records `remote_ceremony.mode: local_only` in status.json. Do not retry
 those steps manually in a local-only cell; there is no remote to reach.
-Each ceremony/plan/verify phase also carries a driver-turn budget
-(`turn_budget` in the YAML: openissue ≤3, set-in-progress ≤2, archive
-≤3, verify-consistency ≤4, plan ≤6). The executor counts phase entries
-across resumes and prints the attempt at phase start; exceeding the
-budget logs `budget_exceeded` and auto-advances instead of stop-looping
-on the same gate. The verification spine (I6/J1/J6) and the `execute`
-human gate never auto-advance.
+Each phase also carries a `turn_budget` in the YAML. The unit is phase
+ENTRIES (one per `workflow run` invocation/resume entering the phase),
+not driver turns spent inside the phase — the executor cannot see
+those; the driver-turn discipline above (verify ≤3, archive ≤1) is the
+in-phase target, the YAML cap is the mechanical entry limit. Caps:
+plan ≤6, openissue ≤3, set-in-progress ≤2, execute ≤6, tdd-green ≤3,
+verify-consistency ≤3, archive ≤3. Exceeding a cap logs
+`budget_exceeded`; ceremony/plan/archive auto-advance instead of
+stop-looping on the same gate, while execute/tdd-green/verify are
+`budget_action: fail_loud` — the run stops with
+`phase_budget_exceeded` before atoms run. Fix the root cause, then
+resume with `--budget-override` to reset that phase's entry counter
+(logged as `budget_override`); do not loop resumes against a
+fail-loud stop. The verification spine (I6/J1/J6) and the `execute`
+human gate never auto-advance. J1 de-duplicates against the sealed
+I6a green proof when the command and tree are identical
+(`deduplicated: true` in verify_proof.json); any tree drift re-runs
+for real, so do not hand-run the full suite again in verify.
 
 In `verify-consistency`, run the deterministic gates first. The J6 proof
 (`specs/changes/${CHANGE_ID}/cr/review-0.json`) carries a `seal_partition`:

@@ -30,10 +30,24 @@
  * Phases may declare `turn_budget`: the executor counts phase entries
  * (one per workflow invocation/resume, persisted in workflow state)
  * against the cap and prints the budget for the driver at phase start.
- * Exceeding it logs `budget_exceeded` and auto-advances — ceremony atoms
- * are skipped and gate stops become advance-with-warning — instead of
- * stop-looping on the same gate. Verification-spine atom failures
- * (I6/J1/J6) and human gates (execute) never auto-advance.
+ * NOTE the unit: `turn_budget` counts phase ENTRIES, not driver turns
+ * spent inside the phase between invocations — the executor cannot see
+ * those; SKILL.md driver-turn discipline is the in-phase target, the
+ * YAML cap is the mechanical entry limit (M22 slice 1, #255).
+ * Exceeding it logs `budget_exceeded`. The consequence is per phase
+ * (`budget_action`): `auto_advance` (default; ceremony phases — atoms
+ * skipped, gate stops become advance-with-warning) or `fail_loud`
+ * (execute / tdd-green / verify-consistency — the run stops with
+ * `phase_budget_exceeded` before any atom runs, instead of looping or
+ * silently advancing). Verification-spine atom failures (I6/J1/J6) and
+ * human gates (execute) never auto-advance either way. A driver who
+ * has fixed the root cause resumes with `--budget-override` (input
+ * `budget_override`), which resets that phase's entry counter and logs
+ * `budget_override` — the override is explicit and on the record,
+ * never inferred. Atom-reported turns (phase-cost ledger) are checked
+ * against the same cap after atoms run: exceeding it logs
+ * `budget_exceeded` with source `atom_reported_turns` and, on
+ * fail_loud phases, stops the run.
  */
 
 import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync } from 'fs';
@@ -62,6 +76,29 @@ const SPINE_ATOM_PREFIXES = ['I6', 'J1.', 'J6.'];
 
 export function isSpineAtom(atomId) {
   return SPINE_ATOM_PREFIXES.some((prefix) => String(atomId || '').startsWith(prefix));
+}
+
+// M22 slice 1 (#255): what exceeding a phase turn_budget does.
+// `auto_advance` is the M21 ceremony behaviour; `fail_loud` stops the
+// run before atoms execute. Anything unrecognized falls back to the
+// M21 default (the workflow schema rejects other values at load).
+export function phaseBudgetAction(phase) {
+  return phase?.budget_action === 'fail_loud' ? 'fail_loud' : 'auto_advance';
+}
+
+// M22 slice 1 (#255): explicit driver override of a phase entry
+// counter. Accepts input.budget_override === true / 'true' (all
+// phases), a phase id string, or a list of phase ids (CLI:
+// `--budget-override` / `--budget-override execute,verify-consistency`
+// arrives as the string form).
+export function budgetOverrideApplies(input, phaseId) {
+  const override = input?.budget_override;
+  if (override === true || override === 'true') return true;
+  if (Array.isArray(override)) return override.includes(phaseId);
+  if (typeof override === 'string') {
+    return override.split(',').map((part) => part.trim()).includes(phaseId);
+  }
+  return false;
 }
 
 /**
@@ -439,23 +476,23 @@ export class WorkflowExecutor {
       // this phase to auto-advance (ceremony atoms skipped, gate stops
       // become advance-with-warning) below.
       const turnBudget = this.phaseTurnBudget(phase);
+      const budgetAction = phaseBudgetAction(phase);
       let phaseAttempt = null;
       let budgetExceeded = false;
       if (turnBudget) {
         state.phase_attempts = { ...(state.phase_attempts || {}) };
-        phaseAttempt = (state.phase_attempts[phase.id] || 0) + 1;
-        state.phase_attempts[phase.id] = phaseAttempt;
-        budgetExceeded = phaseAttempt > turnBudget;
-        this.saveState(state);
-        console.log(
-          `  Turn budget: phase "${phase.id}" ≤${turnBudget} driver turns `
-          + `(attempt ${phaseAttempt}/${turnBudget})`
-          + (budgetExceeded
-            ? ' — budget_exceeded: auto-advancing, do not retry the same gate'
-            : ''),
-        );
-        if (budgetExceeded) {
-          await this.logExecutionEvent('budget_exceeded', {
+        const priorAttempts = state.phase_attempts[phase.id] || 0;
+        // M22 slice 1 (#255): explicit --budget-override resets the
+        // entry counter for this phase; logged, never silent.
+        if (priorAttempts > 0 && budgetOverrideApplies(this.input, phase.id)) {
+          phaseAttempt = 1;
+          state.phase_attempts[phase.id] = phaseAttempt;
+          this.saveState(state);
+          console.log(
+            `  Turn budget: phase "${phase.id}" entry counter reset by `
+            + `--budget-override (was ${priorAttempts}, cap ≤${turnBudget} entries)`,
+          );
+          await this.logExecutionEvent('budget_override', {
             workflow_run_id: this.runtime.workflowRunId,
             workflow: this.workflow.name,
             track: this.workflow.track,
@@ -463,12 +500,56 @@ export class WorkflowExecutor {
             phase_label: phase.label || null,
             phase_index: i,
             turn_budget: turnBudget,
-            phase_attempt: phaseAttempt,
-            action: 'auto_advance',
+            prior_attempts: priorAttempts,
             change_id: this.changeId || null,
             mission_id: this.runtime.missionId || null,
             workflow_integrity_digest: this.workflowManifest.digest,
           });
+        } else {
+          phaseAttempt = priorAttempts + 1;
+          state.phase_attempts[phase.id] = phaseAttempt;
+          budgetExceeded = phaseAttempt > turnBudget;
+          this.saveState(state);
+          console.log(
+            `  Turn budget: phase "${phase.id}" ≤${turnBudget} phase entries `
+            + `(attempt ${phaseAttempt}/${turnBudget})`
+            + (budgetExceeded
+              ? (budgetAction === 'fail_loud'
+                ? ' — budget_exceeded: fail-loud stop, fix the root cause then resume with --budget-override'
+                : ' — budget_exceeded: auto-advancing, do not retry the same gate')
+              : ''),
+          );
+          if (budgetExceeded) {
+            await this.logExecutionEvent('budget_exceeded', {
+              workflow_run_id: this.runtime.workflowRunId,
+              workflow: this.workflow.name,
+              track: this.workflow.track,
+              phase_id: phase.id,
+              phase_label: phase.label || null,
+              phase_index: i,
+              turn_budget: turnBudget,
+              phase_attempt: phaseAttempt,
+              action: budgetAction,
+              source: 'phase_entries',
+              change_id: this.changeId || null,
+              mission_id: this.runtime.missionId || null,
+              workflow_integrity_digest: this.workflowManifest.digest,
+            });
+            // M22 slice 1 (#255): fail_loud phases (execute /
+            // tdd-green / verify) stop here, before any atom runs —
+            // no silent advance past a human gate or the spine, and
+            // no unbounded stop/resume loop either.
+            if (budgetAction === 'fail_loud') {
+              this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+              this.fail(
+                phase,
+                'phase_budget_exceeded',
+                `phase "${phase.id}" entered ${phaseAttempt} times, cap is ${turnBudget}; `
+                + 'fix the root cause, then resume with --budget-override to reset the counter',
+              );
+              return;
+            }
+          }
         }
       }
 
@@ -578,6 +659,42 @@ export class WorkflowExecutor {
             }
           }
         }
+      }
+
+      // M22 slice 1 (#255): phase-cost enforcement. Turns atoms
+      // reported during this phase entry (the ledger's turns factor)
+      // are checked against the same cap — accounting with a
+      // threshold, not just a post-hoc report. Dormant when no atom
+      // reports turns (the current yolo path), mechanical when one
+      // does. fail_loud phases stop; auto_advance phases only log.
+      const reportedTurns = this.runtime.currentPhaseTokens?.turns || 0;
+      if (turnBudget && reportedTurns > turnBudget) {
+        await this.logExecutionEvent('budget_exceeded', {
+          workflow_run_id: this.runtime.workflowRunId,
+          workflow: this.workflow.name,
+          track: this.workflow.track,
+          phase_id: phase.id,
+          phase_label: phase.label || null,
+          phase_index: i,
+          turn_budget: turnBudget,
+          phase_attempt: phaseAttempt,
+          reported_turns: reportedTurns,
+          action: budgetAction,
+          source: 'atom_reported_turns',
+          change_id: this.changeId || null,
+          mission_id: this.runtime.missionId || null,
+          workflow_integrity_digest: this.workflowManifest.digest,
+        });
+        if (budgetAction === 'fail_loud') {
+          this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+          this.fail(
+            phase,
+            'phase_budget_exceeded',
+            `phase "${phase.id}" atoms reported ${reportedTurns} turns, cap is ${turnBudget}`,
+          );
+          return;
+        }
+        console.warn(`  ⚠ budget_exceeded: phase "${phase.id}" atoms reported ${reportedTurns} turns (cap ${turnBudget})`);
       }
 
       // Gate check
