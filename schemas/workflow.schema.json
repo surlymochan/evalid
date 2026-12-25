@@ -47,7 +47,12 @@
           "turn_budget": {
             "type": "integer",
             "minimum": 1,
-            "description": "M21 slice 1 (evalid #246): driver-turn budget for this phase. The executor counts phase entries (one per workflow invocation/resume) against the cap; exceeding it logs budget_exceeded and auto-advances (gate stops become advance-with-warning, ceremony atoms are skipped) instead of stop-looping. Verification-spine atom failures (I6/J1/J6) and human gates never auto-advance."
+            "description": "M21 slice 1 (evalid #246), M22 slice 1 (#255): phase-entry budget. The unit is phase ENTRIES (one per workflow invocation/resume entering the phase, persisted in workflow state), not driver turns spent inside the phase. Exceeding it logs budget_exceeded; the consequence is budget_action. Atom-reported turns are checked against the same cap after atoms run."
+          },
+          "budget_action": {
+            "type": "string",
+            "enum": ["auto_advance", "fail_loud"],
+            "description": "M22 slice 1 (evalid #255): what exceeding turn_budget does. auto_advance (default, ceremony phases): ceremony atoms skipped, gate stops become advance-with-warning. fail_loud (execute/tdd-green/verify-consistency): the run stops with phase_budget_exceeded before atoms run; resume with --budget-override after fixing the root cause. Verification-spine atom failures (I6/J1/J6) and human gates never auto-advance either way."
           },
           "condition": {
             "type": "object",

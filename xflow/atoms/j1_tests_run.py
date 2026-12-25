@@ -14,6 +14,17 @@ always showing unknown. Resolution order per field (agent, model):
 
 `xflow trend` already treats a missing field as unknown, so proofs written
 before M7 keep grouping under unknown without any backfill.
+
+M22 slice 1 (#255): de-duplicate against the I6a green proof. When a
+planned command is byte-identical to the sealed green command, the
+green proof passed with its expectation met and a valid binding, and
+the tree is unchanged since the seal (every sealed hash still matches,
+same git HEAD, no unsealed dirty/untracked path outside the change
+dir), J1 records the result as `deduplicated: true` instead of
+re-running the full suite on the identical tree. Any drift — different
+command, changed file, new unsealed file, moved HEAD, broken binding —
+falls back to a real run. J1 stays a spine atom: it still attests the
+same command on the same tree, it just stops paying for it twice.
 """
 import sys, os, json, argparse, subprocess, re
 from datetime import datetime, timezone
@@ -92,6 +103,69 @@ def extract_commands_from_change_contract(project_root, change_id):
                 return commands
     return []
 
+def load_green_proof(project_root, change_id):
+    """Return the sealed I6a green proof dict, or None if unusable."""
+    proof_path = os.path.join(
+        project_root, 'specs', 'changes', change_id, 'tdd', 'green-0.json')
+    try:
+        with open(proof_path) as f:
+            proof = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(proof, dict):
+        return None
+    if proof.get('phase') != 'green' or not proof.get('passed'):
+        return None
+    if not proof.get('expectation_met') or not proof.get('command'):
+        return None
+    if not isinstance(proof.get('file_hashes'), dict) or not proof['file_hashes']:
+        return None
+    try:
+        import tdd_lib
+        if tdd_lib.compute_binding(proof) != proof.get('binding'):
+            return None
+    except Exception:
+        return None
+    return proof
+
+
+def green_proof_covers(project_root, change_id, command, proof):
+    """True only when `proof` attests `command` on the current tree."""
+    if proof is None or command != proof.get('command'):
+        return False
+    try:
+        from pathlib import Path
+        import tdd_lib
+        root = Path(project_root).resolve()
+        scope = proof.get('snapshot_scope') or {}
+        stats = scope.get('file_stats') if isinstance(scope, dict) else None
+        verdict = tdd_lib.verify_hashes_by_stat(root, proof['file_hashes'], stats)
+        if verdict['mismatched']:
+            return False
+        sealed_head = proof.get('git_head')
+        if sealed_head and tdd_lib.git_head(root) != sealed_head:
+            return False
+        # A file created/changed after the seal is not in file_hashes;
+        # any dirty or untracked path outside the change dir that the
+        # seal does not cover means the tree moved — run for real.
+        status = subprocess.run(
+            ['git', 'status', '--porcelain', '--untracked-files=all'],
+            cwd=project_root, capture_output=True, text=True, timeout=30)
+        if status.returncode == 0:
+            change_prefix = f'specs/changes/{change_id}/'
+            for line in status.stdout.splitlines():
+                path = line[3:].strip().strip('"')
+                if ' -> ' in path:
+                    path = path.split(' -> ', 1)[1]
+                if not path or path.startswith(change_prefix):
+                    continue
+                if path not in proof['file_hashes']:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def verification_command_env():
     env = os.environ.copy()
     # J1's own orchestration change id should not alter the behavior of the
@@ -122,7 +196,20 @@ def main():
     results = []
     all_passed = True
     command_env = verification_command_env()
+    green_proof = load_green_proof(args.project_root, args.change_id)
     for cmd in commands:
+        # M22 slice 1 (#255): same command, same sealed tree as the
+        # I6a green proof — attest from the seal, don't re-run.
+        if green_proof_covers(args.project_root, args.change_id, cmd, green_proof):
+            results.append({
+                'command': cmd,
+                'exit_code': green_proof.get('exit_code', 0),
+                'passed': True,
+                'stdout_tail': (green_proof.get('stdout_tail') or '')[-1000:],
+                'deduplicated': True,
+                'deduplicated_from': 'i6a_green_proof',
+            })
+            continue
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=args.project_root, timeout=120, env=command_env)
         passed = r.returncode == 0
         all_passed = all_passed and passed

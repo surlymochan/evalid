@@ -120,7 +120,7 @@ phases:
     label: "18 · Plan"
     catalog_ref: 18
     required: true
-    # M21 slice 1 (#246): driver-turn budget. Executor counts phase entries
+    # M21 slice 1 (#246): phase-entry budget. Executor counts phase entries
     # (one per workflow invocation / resume) against this cap; exceeding it
     # logs budget_exceeded and auto-advances instead of stop-looping.
     turn_budget: 6
@@ -203,6 +203,14 @@ phases:
     label: "22 · Execute"
     catalog_ref: 22
     required: true
+    # M22 slice 1 (#255): execute was the largest token phase (29.1%)
+    # with no mechanical cap. Budget unit = phase entries (normal run:
+    # 1 entry + 1 resume after the human gate). fail_loud: exceeding
+    # stops the run (phase_budget_exceeded) instead of looping; the
+    # human gate itself is unchanged. Resume after a root-cause fix
+    # with --budget-override.
+    turn_budget: 6
+    budget_action: fail_loud
     atoms:
       - id: B3.status.transition
         with: { to_stage: "execute" }
@@ -214,6 +222,11 @@ phases:
     label: "21b · TDD green + quality"
     catalog_ref: 21
     required: true
+    # M22 slice 1 (#255): green retries are capped (entries);
+    # fail_loud so a red-looping green stops instead of burning
+    # turns. I6 spine failures still stop on their own.
+    turn_budget: 3
+    budget_action: fail_loud
     atoms:
       - id: I6a.tdd.run
         with: { phase: "green", test_command: "${input.tdd_green_command}", expect: "pass" }
@@ -235,9 +248,12 @@ phases:
     label: "23 · Verify consistency"
     catalog_ref: 23
     required: true
-    # Budget caps gate stop-loops only: J1/J6 atom failures never
-    # auto-advance (verification spine, M21 #246).
-    turn_budget: 4
+    # M22 slice 1 (#255): tightened 4 -> 3 to match the SKILL.md
+    # verify discipline (at most 3 turns) and switched to fail_loud:
+    # exceeding stops the run instead of auto-advancing past the J4a
+    # gate. J1/J6 atom failures never auto-advance (spine, M21 #246).
+    turn_budget: 3
+    budget_action: fail_loud
     atoms:
       - id: J1.tests.run
       # M4 lite fast track (evalid #97): J4a/J4b are spec ritual — a `--lite`
