@@ -285,7 +285,9 @@ serial sed ranges across turns). Exploration turns must carry at least 3
 independent parallel calls each.
 Turn 2: write the failing test first (tdd-red seals it) in a new test file,
 batching any last location reads in parallel. Do not hand-edit source yet.
-Turn 3: start the workflow:
+Turn 3: start the workflow, even if localization is incomplete — starting
+late is the failure mode, not starting under-explored; the execute phase
+does the deep reading once:
    `xflow workflow run yolo --title "<issue title>" --change-type backend --tdd-red-command "{test_cmd}" --tdd-green-command "{test_cmd}"`
    (replace <test file> with the test file you wrote; both tdd flags are
    required, without them the run stops at tdd-red.)
@@ -297,6 +299,13 @@ same command. Never run `xflow --help`, `xflow gate --help`,
 `xflow workflow --help`, or read `.as-xflow/config.json` /
 `.as-xflow/pending-gates/*` — the commands above are the whole interface.
 Do not abandon the workflow after a stop: resume it until it completes.
+Late-phase budgets (M21 slice 3b, #252): verify-consistency gets at most
+3 turns and archive at most 1 turn. In verify, do not re-read plan.md,
+status.json, or other spec artifacts to reconstruct state — the gate
+output and the J6 seal_partition are the state; sealed_unchanged files
+are already verified, only seal_drifted files get a fresh read, batched
+in parallel in one turn. Archive is a single resume command: no artifact
+re-reads, no status.json inspection, no completeness double-checking.
 When the workflow completes, stop immediately: no git diff/status
 verification turn, final message at most 3 lines."""
 

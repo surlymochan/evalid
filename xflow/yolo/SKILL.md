@@ -36,10 +36,19 @@ in one call. Deep exploration belongs in the execute phase, done once —
 pre-workflow deep reading duplicates it. Never spend turns on
 `xflow ... --help` or reading `.as-xflow/config.json` / pending-gates
 files; a human-gate stop is cleared with `xflow gate ack <phase>` and the
-same resume command. When the workflow completes, stop: no diff/status
+same resume command. Incomplete localization is not a reason to delay the
+first `workflow run` past turn 3 — starting late is the failure mode.
+Late phases carry the same discipline (M21 slice 3b, #252):
+verify-consistency at most 3 turns, archive at most 1 turn. In verify,
+never re-read `plan.md` / `status.json` / spec artifacts to reconstruct
+state; gate output plus the J6 `seal_partition` are the state, and only
+`seal_drifted` files get a fresh read, batched in parallel. Archive is a
+single resume command — no artifact re-reads or completeness
+double-checking. When the workflow completes, stop: no diff/status
 verification turn, final summary at most 3 lines. (Evidence: slice-2
 small matrix outside-workflow was 60/131 turns, 41 of them exploration
-before `goal set`.)
+before `goal set`; small2 verify+archive was 35/92 turns, 41% of
+tokens, with the prefix still at 5–18 turns per cell.)
 
 When `--change-id` is omitted and the current branch cannot provide one
 (e.g. `main`), the run derives the change id from `--title` and prints it;

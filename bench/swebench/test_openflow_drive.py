@@ -50,6 +50,21 @@ class OpenflowDrivePrompt(unittest.TestCase):
         self.assertIn("stop immediately", prompt)
         self.assertIn("no git diff/status", prompt)
 
+    def test_prompt_carries_late_phase_discipline(self):
+        # M21 slice 3b (#252): small2 verify+archive was 35/92 turns and
+        # 41% of tokens, prefix still 5-18 turns/cell vs the 4 budget.
+        # The prompt must carry the late-phase budgets, the artifact
+        # archaeology ban, seal_partition trust, and the hard turn-3
+        # workflow start.
+        prompt = _drive_prompt()
+        self.assertIn("starting\nlate is the failure mode", prompt)
+        self.assertIn("verify-consistency gets at most\n3 turns", prompt)
+        self.assertIn("archive at most 1 turn", prompt)
+        self.assertIn("do not re-read plan.md", prompt)
+        self.assertIn("seal_partition", prompt)
+        self.assertIn("sealed_unchanged", prompt)
+        self.assertIn("single resume command", prompt)
+
     def test_arm_uses_drive_prompt_with_tdd_command(self):
         src = ARMS.read_text()
         self.assertIn("OPENFLOW_DRIVE.format(test_cmd=E.tdd_command(inst, venv))", src)
