@@ -6696,13 +6696,17 @@ function parseCliArgs(args) {
     if (!part.startsWith('--')) {
       continue;
     }
-    const key = part.slice(2).replace(/-/g, '_');
-    const next = args[i + 1];
-    if (!next || next.startsWith('--')) {
+    // M22 slice 2 (#257): accept the --key=value form. Without it,
+    // `--budget-override=execute` parsed as a single bogus key and the
+    // documented fail-loud recovery flag was silently ignored.
+    const eq = part.indexOf('=');
+    const key = (eq === -1 ? part.slice(2) : part.slice(2, eq)).replace(/-/g, '_');
+    const next = eq === -1 ? args[i + 1] : part.slice(eq + 1);
+    if (eq === -1 && (!next || next.startsWith('--'))) {
       setNestedValue(parsed, key, true);
       continue;
     }
-    i += 1;
+    if (eq === -1) i += 1;
     let value = next;
     if ((value.startsWith('{') && value.endsWith('}')) || (value.startsWith('[') && value.endsWith(']'))) {
       try {

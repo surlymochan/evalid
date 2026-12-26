@@ -44,7 +44,8 @@
  * has fixed the root cause resumes with `--budget-override` (input
  * `budget_override`), which resets that phase's entry counter and logs
  * `budget_override` — the override is explicit and on the record,
- * never inferred. Atom-reported turns (phase-cost ledger) are checked
+ * never inferred, and only bites when the next entry would exceed the
+ * cap (M22 slice 2, #257); a fail-loud stop itself burns no entry. Atom-reported turns (phase-cost ledger) are checked
  * against the same cap after atoms run: exceeding it logs
  * `budget_exceeded` with source `atom_reported_turns` and, on
  * fail_loud phases, stops the run.
@@ -480,11 +481,23 @@ export class WorkflowExecutor {
       let phaseAttempt = null;
       let budgetExceeded = false;
       if (turnBudget) {
-        state.phase_attempts = { ...(state.phase_attempts || {}) };
-        const priorAttempts = state.phase_attempts[phase.id] || 0;
+        // M22 slice 2 (#257): sanitize the persisted counter map — a
+        // legacy/hand-edited state file (string/float/negative values,
+        // non-object map) must not misfire the cap ("2" + 1 = "21"
+        // fail-louded execute on its first real entry).
+        const rawAttempts = state.phase_attempts;
+        state.phase_attempts = (rawAttempts && typeof rawAttempts === 'object' && !Array.isArray(rawAttempts))
+          ? { ...rawAttempts }
+          : {};
+        const rawPrior = state.phase_attempts[phase.id];
+        const priorAttempts = Number.isInteger(rawPrior) && rawPrior > 0 ? rawPrior : 0;
         // M22 slice 1 (#255): explicit --budget-override resets the
         // entry counter for this phase; logged, never silent.
-        if (priorAttempts > 0 && budgetOverrideApplies(this.input, phase.id)) {
+        // M22 slice 2 (#257): only when the next entry would exceed
+        // the cap (prior >= cap). Resetting an under-cap phase would
+        // let a bare --budget-override aimed at execute silently
+        // re-arm tdd-green/verify counters entered later in the run.
+        if (priorAttempts >= turnBudget && budgetOverrideApplies(this.input, phase.id)) {
           phaseAttempt = 1;
           state.phase_attempts[phase.id] = phaseAttempt;
           this.saveState(state);
@@ -507,8 +520,16 @@ export class WorkflowExecutor {
           });
         } else {
           phaseAttempt = priorAttempts + 1;
-          state.phase_attempts[phase.id] = phaseAttempt;
           budgetExceeded = phaseAttempt > turnBudget;
+          // M22 slice 2 (#257): a fail-loud stop does not burn an
+          // entry — persist the counter unchanged at the cap instead
+          // of incrementing on every resume against the stop
+          // (attempts cap+1, cap+2, ... in the ledger). The reported
+          // phase_attempt is still prior + 1, and --budget-override
+          // (prior >= cap) still resets.
+          state.phase_attempts[phase.id] = (budgetExceeded && budgetAction === 'fail_loud')
+            ? priorAttempts
+            : phaseAttempt;
           this.saveState(state);
           console.log(
             `  Turn budget: phase "${phase.id}" ≤${turnBudget} phase entries `
