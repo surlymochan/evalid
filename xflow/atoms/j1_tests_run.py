@@ -151,8 +151,8 @@ def green_proof_covers(project_root, change_id, command, proof):
         status = subprocess.run(
             ['git', 'status', '--porcelain', '--untracked-files=all'],
             cwd=project_root, capture_output=True, text=True, timeout=30)
+        change_prefix = f'specs/changes/{change_id}/'
         if status.returncode == 0:
-            change_prefix = f'specs/changes/{change_id}/'
             for line in status.stdout.splitlines():
                 path = line[3:].strip().strip('"')
                 if ' -> ' in path:
@@ -160,6 +160,20 @@ def green_proof_covers(project_root, change_id, command, proof):
                 if not path or path.startswith(change_prefix):
                     continue
                 if path not in proof['file_hashes']:
+                    return False
+        else:
+            # M22 slice 2 (#257): git status unavailable (non-git
+            # project, dubious ownership, git error) must not skip
+            # the unsealed-file check — a file created after the seal
+            # is in neither file_hashes nor any status output, and
+            # deduping past it attests a tree that never ran. Walk
+            # the tree instead: any file outside the change dir that
+            # the seal does not cover means the tree moved.
+            for rel, _full in tdd_lib.iter_project_files(
+                    root, change_prefix.rstrip('/')):
+                if rel.startswith(change_prefix):
+                    continue
+                if rel not in proof['file_hashes']:
                     return False
         return True
     except Exception:

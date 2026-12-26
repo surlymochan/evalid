@@ -114,7 +114,8 @@ stop-looping on the same gate, while execute/tdd-green/verify are
 `budget_action: fail_loud` — the run stops with
 `phase_budget_exceeded` before atoms run. Fix the root cause, then
 resume with `--budget-override` to reset that phase's entry counter
-(logged as `budget_override`); do not loop resumes against a
+(logged as `budget_override`; it only bites on a phase at/over its
+cap, so it cannot re-arm other phases); do not loop resumes against a
 fail-loud stop. The verification spine (I6/J1/J6) and the `execute`
 human gate never auto-advance. J1 de-duplicates against the sealed
 I6a green proof when the command and tree are identical

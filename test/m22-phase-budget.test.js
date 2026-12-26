@@ -234,3 +234,178 @@ describe('J1 green-proof de-duplication (M22 #255)', () => {
     }
   });
 });
+
+describe('M22 slice 2 edge audit (#257)', () => {
+  const failPhases = (cap) => [{
+    id: 'tdd-green', label: 'green', required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+
+  test('override does not reset an under-cap phase', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s2-undercap-'));
+    try {
+      const changeId = 'chg-m22s2-undercap';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      const phases = failPhases(3);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      // Prior = 1 < cap 3: a bare override must not re-arm the counter.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry, { budget_override: true }).run(),
+        /atom_failed/);
+      const log = readLog(projectRoot);
+      assert.equal(log.filter((e) => e.kind === 'budget_override').length, 0);
+      // Counting continued: entry 3 still runs, entry 4 fail-louds.
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('fail-loud stop burns no entry: counter freezes at cap', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s2-freeze-'));
+    try {
+      const changeId = 'chg-m22s2-freeze';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      const phases = failPhases(1);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      const exceeded = readLog(projectRoot).filter((e) => e.kind === 'budget_exceeded');
+      assert.deepEqual(exceeded.map((e) => e.phase_attempt), [2, 2],
+        'repeated resumes against the stop report the same attempt');
+      const state = JSON.parse(readFileSync(
+        resolve(projectRoot, '.as-xflow', 'workflow-state.json'), 'utf8'));
+      assert.equal(state.phase_attempts['tdd-green'], 1, 'counter stays at cap');
+      // Override still resets from the frozen counter.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry, { budget_override: 'tdd-green' }).run(),
+        /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('corrupt phase_attempts values do not misfire the cap', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s2-corrupt-'));
+    try {
+      const changeId = 'chg-m22s2-corrupt';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'B3.status.transition',
+        `export default async function run() { return { ok: true }; }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 6, budget_action: 'fail_loud',
+        atoms: [{ id: 'B3.status.transition' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      // Legacy/hand-edited state: string counter ("2" + 1 === "21"
+      // used to fail-loud execute on its first real entry).
+      const stateDir = resolve(projectRoot, '.as-xflow');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(resolve(stateDir, 'workflow-state.json'), JSON.stringify({
+        workflow: WORKFLOW.name, change_id: changeId,
+        completed_phases: [], last_completed_phase: null,
+        phase_attempts: { execute: '2' },
+      }), 'utf8');
+      await makeExecutor(projectRoot, changeId, phases, registry).run();
+      const state = JSON.parse(readFileSync(
+        resolve(stateDir, 'workflow-state.json'), 'utf8'));
+      assert.equal(state.phase_attempts.execute, 1);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('J1 in a non-git project: unsealed new file re-runs, unchanged tree dedups', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s2-j1nogit-'));
+    const marker = join(projectRoot, '..', `m22s2-j1-marker-${Date.now()}-${Math.random()}.txt`);
+    try {
+      const changeId = 'chg-m22s2-j1nogit';
+      const changeRoot = resolve(projectRoot, 'specs', 'changes', changeId);
+      mkdirSync(changeRoot, { recursive: true });
+      writeFileSync(resolve(projectRoot, 'a.txt'), 'base\n', 'utf8');
+      const command = `node -e "require('fs').appendFileSync('${marker}','x')"`;
+      writeFileSync(resolve(changeRoot, 'plan.md'),
+        `# Plan\n\n## Verification Commands\n\n\`\`\`bash\n${command}\n\`\`\`\n`, 'utf8');
+      const seal = spawnSync('python3', ['xflow/atoms/i6a_tdd_run.py',
+        '--project-root', projectRoot, '--change-id', changeId,
+        '--phase', 'green', '--test-command', command, '--expect', 'pass'],
+        { cwd: REPO_ROOT, encoding: 'utf8' });
+      assert.equal(seal.status, 0, seal.stderr || seal.stdout);
+      const runJ1 = () => {
+        const r = spawnSync('python3', ['xflow/atoms/j1_tests_run.py',
+          '--project-root', projectRoot, '--change-id', changeId],
+          { cwd: REPO_ROOT, encoding: 'utf8' });
+        assert.equal(r.status, 0, r.stderr || r.stdout);
+        return JSON.parse(readFileSync(resolve(changeRoot, 'verify_proof.json'), 'utf8'));
+      };
+      const markerRuns = () => (existsSync(marker) ? readFileSync(marker, 'utf8').length : 0);
+      assert.equal(markerRuns(), 1);
+      // Unchanged non-git tree still dedups.
+      assert.equal(runJ1().results[0].deduplicated, true);
+      assert.equal(markerRuns(), 1);
+      // A new unsealed file after the seal must re-run for real —
+      // git status is unavailable here, so this needs the walk.
+      writeFileSync(resolve(projectRoot, 'new-module.txt'), 'surprise\n', 'utf8');
+      assert.equal(runJ1().results[0].deduplicated, undefined);
+      assert.equal(markerRuns(), 2);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(marker, { force: true });
+    }
+  });
+
+  test('CLI --budget-override=<phase> equals form reaches the executor', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s2-cli-'));
+    try {
+      const changeId = 'chg-m22s2-cli';
+      seedChange(projectRoot, changeId);
+      const workflowPath = resolve(projectRoot, 'wf.yaml');
+      writeFileSync(workflowPath, `name: m22s2-cli
+version: 1
+track: lite
+requires:
+  gh: false
+phases:
+  - id: execute
+    label: "Execute"
+    catalog_ref: 22
+    required: true
+    turn_budget: 1
+    budget_action: fail_loud
+    atoms:
+      - id: B3.status.transition
+        with:
+          to_stage: "execute"
+    gate:
+      type: human
+`, 'utf8');
+      const runCli = (extra) => spawnSync('node',
+        ['bin/evalid.js', 'workflow', 'run', workflowPath,
+          '--project-root', projectRoot, '--change-id', changeId, ...extra],
+        { cwd: REPO_ROOT, encoding: 'utf8' });
+      const first = runCli([]);
+      assert.notEqual(first.status, 0, 'human gate stops entry 1');
+      assert.doesNotMatch(`${first.stdout}\n${first.stderr}`, /phase_budget_exceeded/);
+      const second = runCli([]);
+      assert.match(`${second.stdout}\n${second.stderr}`, /phase_budget_exceeded/,
+        'entry 2 exceeds cap 1');
+      const third = runCli(['--budget-override=execute']);
+      assert.doesNotMatch(`${third.stdout}\n${third.stderr}`, /phase_budget_exceeded/,
+        'equals-form override resets and reaches the human gate again');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
