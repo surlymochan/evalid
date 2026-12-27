@@ -69,6 +69,12 @@
  * by an {"ok":true} stdout, and log lines before its JSON report
  * no longer drop reported turns; change ids with path separators
  * are rejected instead of writing status outside specs/changes/.
+ * M22 slice 6 (#265): state and status-mirror counters merge by
+ * per-phase max on load, so editing one file's counter down (or a
+ * crash between the two writes) no longer refunds entries; a
+ * phase id'd `__proto__` persists its counter as an own property
+ * instead of vanishing into the prototype setter; duplicate
+ * phase ids are rejected instead of sharing one counter.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -131,6 +137,17 @@ export function budgetOverrideApplies(input, phaseId) {
 // phase in this workflow (typos, empty value). Silently ignoring
 // them left the driver looping against the fail-loud stop with no
 // hint the flag did nothing — same trap as the slice-2 `=` form.
+// M22 slice 6 (#265): write a phase-entry counter as an own data
+// property. Plain assignment `attempts['__proto__'] = 1` invokes the
+// Object.prototype setter, which silently drops a numeric value —
+// a phase literally id'd `__proto__` (the schema allows any string
+// id) never persisted its counter and its fail-loud cap never bit.
+export function setPhaseAttempt(attempts, phaseId, value) {
+  Object.defineProperty(attempts, phaseId, {
+    value, writable: true, enumerable: true, configurable: true,
+  });
+}
+
 export function budgetOverrideUnknownPhases(input, phaseIds) {
   const override = input?.budget_override;
   const known = new Set(phaseIds || []);
@@ -212,6 +229,17 @@ export class WorkflowExecutor {
       throw new Error(
         `invalid change_id ${JSON.stringify(this.changeId)}: `
         + 'must be a single path segment (no "/", "\\", "." or "..")');
+    }
+    // M22 slice 6 (#265): duplicate phase ids share one budget
+    // counter, one resume position and one human-gate file — two
+    // `execute` phases capped at 1 each fail-louded the second on
+    // its first entry. Reject loud instead of miscounting.
+    const seenPhaseIds = new Set();
+    for (const phase of this.phases || []) {
+      if (seenPhaseIds.has(phase.id)) {
+        throw new Error(`duplicate phase id ${JSON.stringify(phase.id)} in workflow "${workflow?.name || 'unknown'}"`);
+      }
+      seenPhaseIds.add(phase.id);
     }
     this.input = input;
     this.exitOnFailure = exitOnFailure;
@@ -675,7 +703,7 @@ export class WorkflowExecutor {
         // re-arm tdd-green/verify counters entered later in the run.
         if (priorAttempts >= turnBudget && budgetOverrideApplies(this.input, phase.id)) {
           phaseAttempt = 1;
-          state.phase_attempts[phase.id] = phaseAttempt;
+          setPhaseAttempt(state.phase_attempts, phase.id, phaseAttempt);
           this.saveState(state);
           console.log(
             `  Turn budget: phase "${phase.id}" entry counter reset by `
@@ -703,9 +731,8 @@ export class WorkflowExecutor {
           // (attempts cap+1, cap+2, ... in the ledger). The reported
           // phase_attempt is still prior + 1, and --budget-override
           // (prior >= cap) still resets.
-          state.phase_attempts[phase.id] = (budgetExceeded && budgetAction === 'fail_loud')
-            ? priorAttempts
-            : phaseAttempt;
+          setPhaseAttempt(state.phase_attempts, phase.id,
+            (budgetExceeded && budgetAction === 'fail_loud') ? priorAttempts : phaseAttempt);
           this.saveState(state);
           console.log(
             `  Turn budget: phase "${phase.id}" ≤${turnBudget} phase entries `
@@ -1461,11 +1488,33 @@ export class WorkflowExecutor {
         // M22 slice 5 (#263): the phase_attempts field itself
         // deleted from an otherwise-valid state file is the same
         // one-file reset in miniature — restore from the mirror.
-        if (this.changeId && parsed?.change_id === this.changeId
-          && !(parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
-            && !Array.isArray(parsed.phase_attempts))) {
-          const mirror = this.mirrorCounters();
-          if (mirror) parsed.phase_attempts = mirror;
+        // M22 slice 6 (#265): editing a counter *down* in one file
+        // while the mirror still holds the capped value is the
+        // same reset again (and a crash between saveState's two
+        // writes diverges the files the same way). Counters only
+        // ever grow — the one legitimate decrease, --budget-
+        // override, is written to both files in the same save — so
+        // merge state and mirror per phase by max. A crash inside
+        // that override save resurrects the old counter and the
+        // driver overrides once more; that is the fail-safe side.
+        // The mirror's policy digest is not re-checked here: a
+        // sanctioned rerun after a workflow edit clears the state
+        // stamp while the mirror still carries the old one, and
+        // the state-side digest check above already ran.
+        if (this.changeId && parsed?.change_id === this.changeId) {
+          const mirror = this.mirrorCounters({ checkIntegrity: false });
+          if (mirror) {
+            const merged = {};
+            const sanitize = (value) => (typeof value === 'number'
+              && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+            const fromState = (parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
+              && !Array.isArray(parsed.phase_attempts)) ? parsed.phase_attempts : {};
+            for (const phaseId of new Set([...Object.keys(fromState), ...Object.keys(mirror)])) {
+              setPhaseAttempt(merged, phaseId,
+                Math.max(sanitize(fromState[phaseId]), sanitize(mirror[phaseId])));
+            }
+            parsed.phase_attempts = merged;
+          }
         }
         return parsed;
       }
@@ -1503,13 +1552,13 @@ export class WorkflowExecutor {
   // saveState, or null when there is no usable mirror. Restoring
   // counters also verifies the mirror's budget policy, so deleting
   // the global state file cannot launder a cap edit either.
-  mirrorCounters() {
+  mirrorCounters({ checkIntegrity = true } = {}) {
     if (!this.changeId || !this.changeStatusFile) return null;
     const status = this.readChangeStatus();
     if (!status || status.change_id !== this.changeId) return null;
     const attempts = status.phase_attempts;
     if (!attempts || typeof attempts !== 'object' || Array.isArray(attempts)) return null;
-    this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
+    if (checkIntegrity) this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
     return { ...attempts };
   }
 

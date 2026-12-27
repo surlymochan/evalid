@@ -74,7 +74,15 @@ export function load(workflowPath, { skipRuntimeChecks = false } = {}) {
   const registry = loadRegistry();
   const errors = [];
 
+  // M22 slice 6 (#265): duplicate phase ids share one budget
+  // counter, resume position and human-gate file in the executor —
+  // reject at load instead of miscounting entries.
+  const seenPhaseIds = new Set();
   for (const phase of workflow.phases) {
+    if (seenPhaseIds.has(phase.id)) {
+      errors.push(`Duplicate phase id "${phase.id}"`);
+    }
+    seenPhaseIds.add(phase.id);
     for (const atomRef of (phase.atoms || [])) {
       const atomDef = registry.atoms[atomRef.id];
       if (!atomDef) {
