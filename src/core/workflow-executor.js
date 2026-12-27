@@ -53,6 +53,12 @@
  * state file stops loud instead of silently resetting counters;
  * one active run per project (pid run lock, stale locks taken
  * over); turns-only atom usage reports feed the budget check.
+ * M22 slice 4 (#261): rerun preparation and workflow-state
+ * round-trips preserve counters; non-object state JSON and a
+ * deleted status.json no longer reset them; human-gate approvals
+ * are scoped to their change; gate-atom turns are checked too;
+ * unknown --budget-override phase names warn instead of silently
+ * doing nothing.
  */
 
 import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from 'fs';
@@ -99,11 +105,35 @@ export function phaseBudgetAction(phase) {
 export function budgetOverrideApplies(input, phaseId) {
   const override = input?.budget_override;
   if (override === true || override === 'true') return true;
-  if (Array.isArray(override)) return override.includes(phaseId);
+  if (Array.isArray(override)) {
+    // Repeated CLI flags can mix bare and named forms
+    // (`--budget-override --budget-override execute` parses to
+    // [true, 'execute']); the bare form means all phases.
+    return override.includes(true) || override.includes('true') || override.includes(phaseId);
+  }
   if (typeof override === 'string') {
     return override.split(',').map((part) => part.trim()).includes(phaseId);
   }
   return false;
+}
+
+// M22 slice 4 (#261): phase names in --budget-override that match no
+// phase in this workflow (typos, empty value). Silently ignoring
+// them left the driver looping against the fail-loud stop with no
+// hint the flag did nothing — same trap as the slice-2 `=` form.
+export function budgetOverrideUnknownPhases(input, phaseIds) {
+  const override = input?.budget_override;
+  const known = new Set(phaseIds || []);
+  let names = [];
+  if (typeof override === 'string') {
+    names = override.split(',').map((part) => part.trim());
+  } else if (Array.isArray(override)) {
+    names = override.filter((entry) => typeof entry === 'string')
+      .flatMap((entry) => entry.split(',').map((part) => part.trim()));
+  } else {
+    return [];
+  }
+  return names.filter((name) => name !== 'true' && !known.has(name));
 }
 
 /**
@@ -314,7 +344,10 @@ export class WorkflowExecutor {
       phase_id: phase?.id || 'unknown',
       status,
       duration_ms: Math.max(0, Date.now() - startedAtMs),
-      tokens: this.runtime.currentPhaseTokens && this.runtime.currentPhaseTokens.total > 0
+      // M22 slice 4 (#261): turns-only reports (total 0) still
+      // belong in the ledger — gating on total dropped their turns.
+      tokens: this.runtime.currentPhaseTokens
+        && (this.runtime.currentPhaseTokens.total > 0 || this.runtime.currentPhaseTokens.turns > 0)
         ? { ...this.runtime.currentPhaseTokens }
         : null,
     };
@@ -382,7 +415,7 @@ export class WorkflowExecutor {
       change_id: this.changeId || null,
       started_at: new Date().toISOString(),
     };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         writeFileSync(lockFile, JSON.stringify(owner, null, 2), { flag: 'wx' });
         this.runLockFile = lockFile;
@@ -403,7 +436,16 @@ export class WorkflowExecutor {
           `another run is active in this project (pid ${ownerPid}, run ${existing?.run_id || 'unknown'}, `
           + `started ${existing?.started_at || 'unknown'}); wait for it or, if that pid is not a workflow run, delete ${lockFile}`);
       }
-      // Stale lock (owner dead or unreadable): take over.
+      // Stale lock (owner dead or unreadable): take over. Re-read
+      // first and only unlink the exact lock we judged stale — if
+      // another process already took over, its fresh lock must not
+      // be deleted from under it (M22 slice 4, #261; a residual
+      // TOCTOU window between re-read and unlink remains).
+      let current = null;
+      try { current = JSON.parse(readFileSync(lockFile, 'utf8')); } catch { current = null; }
+      if (current && (current.pid !== existing?.pid || current.run_id !== existing?.run_id)) {
+        continue;
+      }
       try { unlinkSync(lockFile); } catch { /* raced removal; retry create */ }
     }
     this.fail(null, 'workflow_run_locked', `could not acquire ${lockFile}`);
@@ -456,6 +498,26 @@ export class WorkflowExecutor {
       // M21 slice 1 (#246): gh/remote probe verdict for ceremony skips.
       remote_ceremony: this.remoteCeremonyState(),
     });
+
+    // M22 slice 4 (#261): warn on override names that match no
+    // phase instead of silently doing nothing.
+    const unknownOverridePhases = budgetOverrideUnknownPhases(
+      this.input, this.phases.map((phase) => phase.id));
+    if (unknownOverridePhases.length > 0) {
+      console.warn(
+        `  ⚠ --budget-override names no phase in this workflow: `
+        + `${unknownOverridePhases.map((name) => JSON.stringify(name)).join(', ')} `
+        + `(phases: ${this.phases.map((phase) => phase.id).join(', ')})`);
+      await this.logExecutionEvent('budget_override_unknown', {
+        workflow_run_id: this.runtime.workflowRunId,
+        workflow: this.workflow.name,
+        track: this.workflow.track,
+        unknown_phases: unknownOverridePhases,
+        change_id: this.changeId || null,
+        mission_id: this.runtime.missionId || null,
+        workflow_integrity_digest: this.workflowManifest.digest,
+      });
+    }
 
     if (rerunRequest?.phase_id) {
       const idx = this.phases.findIndex((phase) => phase.id === rerunRequest.phase_id);
@@ -571,7 +633,12 @@ export class WorkflowExecutor {
           ? { ...rawAttempts }
           : {};
         const rawPrior = state.phase_attempts[phase.id];
-        const priorAttempts = Number.isInteger(rawPrior) && rawPrior > 0 ? rawPrior : 0;
+        // M22 slice 4 (#261): a positive float counter floors
+        // instead of resetting to 0 (hand-edited 2.5 must not evade
+        // a cap of 2); strings/negatives still sanitize to 0.
+        const priorAttempts = typeof rawPrior === 'number' && Number.isFinite(rawPrior) && rawPrior > 0
+          ? Math.floor(rawPrior)
+          : 0;
         // M22 slice 1 (#255): explicit --budget-override resets the
         // entry counter for this phase; logged, never silent.
         // M22 slice 2 (#257): only when the next entry would exceed
@@ -753,41 +820,14 @@ export class WorkflowExecutor {
         }
       }
 
-      // M22 slice 1 (#255): phase-cost enforcement. Turns atoms
-      // reported during this phase entry (the ledger's turns factor)
-      // are checked against the same cap — accounting with a
-      // threshold, not just a post-hoc report. Dormant when no atom
-      // reports turns (the current yolo path), mechanical when one
-      // does. fail_loud phases stop; auto_advance phases only log.
-      const reportedTurns = this.runtime.currentPhaseTokens?.turns || 0;
-      if (turnBudget && reportedTurns > turnBudget) {
-        await this.logExecutionEvent('budget_exceeded', {
-          workflow_run_id: this.runtime.workflowRunId,
-          workflow: this.workflow.name,
-          track: this.workflow.track,
-          phase_id: phase.id,
-          phase_label: phase.label || null,
-          phase_index: i,
-          turn_budget: turnBudget,
-          phase_attempt: phaseAttempt,
-          reported_turns: reportedTurns,
-          action: budgetAction,
-          source: 'atom_reported_turns',
-          change_id: this.changeId || null,
-          mission_id: this.runtime.missionId || null,
-          workflow_integrity_digest: this.workflowManifest.digest,
-        });
-        if (budgetAction === 'fail_loud') {
-          this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
-          this.fail(
-            phase,
-            'phase_budget_exceeded',
-            `phase "${phase.id}" atoms reported ${reportedTurns} turns, cap is ${turnBudget}`,
-          );
-          return;
-        }
-        console.warn(`  ⚠ budget_exceeded: phase "${phase.id}" atoms reported ${reportedTurns} turns (cap ${turnBudget})`);
-      }
+      // M22 slice 1 (#255): phase-cost enforcement (see
+      // enforceReportedTurns). Checked after atoms and again after
+      // the gate — a deterministic gate atom reporting turns used
+      // to escape the check entirely (M22 slice 4, #261).
+      let turnsCheckedAt = await this.enforceReportedTurns({
+        phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
+        phaseStartedAtMs, alreadyChecked: 0,
+      });
 
       // Gate check
       const gateResult = await this.runGate(phase);
@@ -825,6 +865,11 @@ export class WorkflowExecutor {
       } else {
         console.log(`  ✓ Gate: ${phase.gate?.type || 'skip'}`);
       }
+
+      turnsCheckedAt = await this.enforceReportedTurns({
+        phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
+        phaseStartedAtMs, alreadyChecked: turnsCheckedAt,
+      });
 
       // Advance
       state.last_completed_phase = phase.id;
@@ -1139,6 +1184,46 @@ export class WorkflowExecutor {
     }
   }
 
+  // M22 slice 1 (#255): turns atoms reported during this phase entry
+  // (the ledger's turns factor) are checked against the same cap —
+  // accounting with a threshold, not just a post-hoc report. Dormant
+  // when no atom reports turns (the current yolo path), mechanical
+  // when one does. fail_loud phases stop; auto_advance phases only
+  // log. Returns the turns value now checked, so a second call after
+  // the gate only re-fires when the gate atom added turns (#261).
+  async enforceReportedTurns({ phase, phaseIndex, turnBudget, budgetAction, phaseAttempt, phaseStartedAtMs, alreadyChecked = 0 }) {
+    const reportedTurns = this.runtime.currentPhaseTokens?.turns || 0;
+    if (!turnBudget || reportedTurns <= turnBudget || reportedTurns <= alreadyChecked) {
+      return Math.max(alreadyChecked, reportedTurns);
+    }
+    await this.logExecutionEvent('budget_exceeded', {
+      workflow_run_id: this.runtime.workflowRunId,
+      workflow: this.workflow.name,
+      track: this.workflow.track,
+      phase_id: phase.id,
+      phase_label: phase.label || null,
+      phase_index: phaseIndex,
+      turn_budget: turnBudget,
+      phase_attempt: phaseAttempt,
+      reported_turns: reportedTurns,
+      action: budgetAction,
+      source: 'atom_reported_turns',
+      change_id: this.changeId || null,
+      mission_id: this.runtime.missionId || null,
+      workflow_integrity_digest: this.workflowManifest.digest,
+    });
+    if (budgetAction === 'fail_loud') {
+      this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+      this.fail(
+        phase,
+        'phase_budget_exceeded',
+        `phase "${phase.id}" atoms reported ${reportedTurns} turns, cap is ${turnBudget}`,
+      );
+    }
+    console.warn(`  ⚠ budget_exceeded: phase "${phase.id}" atoms reported ${reportedTurns} turns (cap ${turnBudget})`);
+    return reportedTurns;
+  }
+
   // ─── Gate dispatch ────────────────────────────────────────────────────────
 
   async runGate(phase) {
@@ -1198,7 +1283,13 @@ export class WorkflowExecutor {
         if (existsSync(gateFile)) {
           try {
             const pending = JSON.parse(readFileSync(gateFile, 'utf8'));
-            if (pending.status === 'approved') {
+            // M22 slice 4 (#261): an approval is scoped to the
+            // change it was granted for — the gate file is keyed by
+            // phase only and approvals are never consumed, so a
+            // previous change's approval used to wave the next
+            // change's human gate straight through.
+            if (pending.status === 'approved'
+              && (!this.changeId || pending.change_id === this.changeId)) {
               console.log(`  ✓ Human gate approved: ${phase.id}`);
               return { ok: true, verdict: 'approved', gate_file: gateFile };
             }
@@ -1210,6 +1301,7 @@ export class WorkflowExecutor {
         const gatePayload = autoApproveHumanGates
           ? {
               phase: phase.id,
+              change_id: this.changeId || null,
               status: 'approved',
               created_at: new Date().toISOString(),
               approved_at: new Date().toISOString(),
@@ -1218,6 +1310,7 @@ export class WorkflowExecutor {
             }
           : {
               phase: phase.id,
+              change_id: this.changeId || null,
               status: 'pending_human',
               created_at: new Date().toISOString(),
               instructions: `Review phase "${phase.id}" and run: xflow gate ack ${phase.id}`,
@@ -1246,15 +1339,22 @@ export class WorkflowExecutor {
       try {
         parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'));
       } catch {
-        // M22 slice 3 (#259): an unparseable state file must not
-        // silently reset resume position and phase-budget counters
-        // (a crash mid-write used to evade a fail-loud cap with no
-        // warning). Preserve the corrupt bytes for forensics and
-        // stop loud; deleting the file is the explicit fresh start.
+        parsed = undefined;
+      }
+      // M22 slice 3 (#259): an unparseable state file must not
+      // silently reset resume position and phase-budget counters
+      // (a crash mid-write used to evade a fail-loud cap with no
+      // warning). Preserve the corrupt bytes for forensics and
+      // stop loud; deleting the file is the explicit fresh start.
+      // M22 slice 4 (#261): valid JSON that is not an object
+      // (`[]`, `123`, `null`) is corrupt too — `[]` used to reset
+      // counters silently, scalars crashed with an unnamed error.
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || (typeof parsed.version === 'number' && parsed.version > 1)) {
         const preserved = `${this.stateFile}.corrupt-${Date.now()}`;
         try { renameSync(this.stateFile, preserved); } catch { /* keep original path in message */ }
         this.fail(null, 'workflow_state_corrupt',
-          `${this.stateFile} is not valid JSON (preserved as ${preserved}); `
+          `${this.stateFile} is not a valid workflow state object (preserved as ${preserved}); `
           + 'inspect it, then delete it to start fresh — budget counters were not silently reset');
       }
       {
@@ -1267,7 +1367,13 @@ export class WorkflowExecutor {
             last_completed_phase: null,
           };
         }
-        if (this.changeStatusFile && !existsSync(this.changeStatusFile)) {
+        // M22 slice 4 (#261): a missing status.json no longer
+        // resets state that belongs to this change — deleting one
+        // of the two state files was a silent counter reset. Only
+        // unattributable legacy state (no change_id) with no status
+        // file still starts fresh.
+        if (this.changeId && !parsed?.change_id
+          && this.changeStatusFile && !existsSync(this.changeStatusFile)) {
           return {
             workflow: this.workflow.name,
             change_id: this.changeId,

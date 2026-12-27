@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 
 function nowIso() {
@@ -9,17 +10,27 @@ function loadExecutorState(stateFile) {
   if (!existsSync(stateFile)) {
     return null;
   }
+  // M22 slice 4 (#261): corrupt state fails loud instead of being
+  // treated as empty — preparing a rerun over a silently-reset
+  // state wiped the phase-budget counters with it.
+  let parsed;
   try {
-    const raw = readFileSync(stateFile, 'utf8');
-    return raw.trim() ? JSON.parse(raw) : null;
+    parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
   } catch {
-    return null;
+    throw new Error(`workflow_state_corrupt: ${stateFile} is not valid JSON; inspect it, then delete it to start fresh`);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`workflow_state_corrupt: ${stateFile} is not a JSON object; inspect it, then delete it to start fresh`);
+  }
+  return parsed;
 }
 
 function saveExecutorState(stateFile, state) {
   mkdirSync(dirname(stateFile), { recursive: true });
-  writeFileSync(stateFile, `${JSON.stringify({ ...state, updated_at: nowIso() }, null, 2)}\n`, 'utf8');
+  // Atomic write-then-rename, same as the executor's saveState.
+  const tmp = `${stateFile}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(tmp, `${JSON.stringify({ ...state, updated_at: nowIso() }, null, 2)}\n`, 'utf8');
+  renameSync(tmp, stateFile);
 }
 
 function trimCompletedPhases(completedPhases = [], allowedPhaseIds = new Set()) {
@@ -57,9 +68,22 @@ export function prepareWorkflowRerun({
   const allowedCompleted = new Set(previousPhase ? phaseOrder.slice(0, phaseIndex) : []);
   const stateFile = resolve(projectRoot, '.as-xflow', 'workflow-state.json');
   const current = loadExecutorState(stateFile) || {};
+  const effectiveChangeId = changeId || current.change_id || null;
   const nextState = {
+    // M22 slice 4 (#261): preserve executor-owned fields
+    // (phase_attempts above all) — a rerun is an explicit re-entry
+    // that must burn budget, not a counter reset. Counters from a
+    // different change do not carry over.
+    ...current,
+    ...(current.change_id && effectiveChangeId !== current.change_id
+      ? { phase_attempts: undefined }
+      : {}),
+    // Integrity digest is re-stamped by the executor on its next
+    // save; an operator rerun after a workflow edit must not be
+    // blocked by the stale digest it is explicitly re-entering past.
+    workflow_integrity: undefined,
     workflow: workflow.name,
-    change_id: current.change_id || changeId || null,
+    change_id: effectiveChangeId,
     started_at: current.started_at || nowIso(),
     status: 'active',
     completed_phases: trimCompletedPhases(current.completed_phases, allowedCompleted),
