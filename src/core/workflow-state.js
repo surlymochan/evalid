@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -28,6 +28,11 @@ function ensureStateDefaults(state = {}, { workflowName = null, changeId = null,
   const phase = currentPhase || state.current_phase || state.last_completed_phase || order[0] || null;
   const phaseIndex = phase ? order.indexOf(phase) : null;
   return {
+    // M22 slice 4 (#261): preserve fields this module does not own
+    // (phase_attempts, rerun, workflow_integrity, ...) — rebuilding
+    // the state from known fields only wiped the executor's budget
+    // counters on any E1/E2/E7 round-trip through this file.
+    ...state,
     version: state.version || 1,
     workflow_id: state.workflow_id || makeId('wf'),
     workflow: state.workflow || workflowName || null,
@@ -54,19 +59,30 @@ export function loadWorkflowState(projectRoot = process.cwd(), options = {}) {
     return ensureStateDefaults({}, options);
   }
 
+  // M22 slice 4 (#261): a corrupt/non-object state file fails loud
+  // here too — silently substituting fresh defaults and saving them
+  // back reset resume position and budget counters (the executor
+  // already stops with workflow_state_corrupt; this path must not
+  // be the quiet way around it).
+  let parsed;
   try {
-    const raw = readFileSync(file, 'utf8');
-    const parsed = raw.trim() ? JSON.parse(raw) : {};
-    return ensureStateDefaults(parsed, options);
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
-    return ensureStateDefaults({}, options);
+    throw new Error(`workflow_state_corrupt: ${file} is not valid JSON; inspect it, then delete it to start fresh`);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`workflow_state_corrupt: ${file} is not a JSON object; inspect it, then delete it to start fresh`);
+  }
+  return ensureStateDefaults(parsed, options);
 }
 
 export function saveWorkflowState(projectRoot = process.cwd(), state = {}) {
   const file = resolveWorkflowStateFile(projectRoot);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  // Atomic write-then-rename, same as the executor's saveState.
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  renameSync(tmp, file);
   return file;
 }
 

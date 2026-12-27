@@ -7,8 +7,12 @@ import { spawnSync } from 'node:child_process';
 import {
   WorkflowExecutor,
   budgetOverrideApplies,
+  budgetOverrideUnknownPhases,
   phaseBudgetAction,
 } from '../src/core/workflow-executor.js';
+import { extractTokenUsage } from '../src/core/phase-cost.js';
+import { prepareWorkflowRerun } from '../src/core/workflow-rerun.js';
+import { loadWorkflowState, saveWorkflowState } from '../src/core/workflow-state.js';
 
 // M22 slice 1 (#255): hard phase-budget enforcement.
 // - execute / tdd-green / verify-consistency carry fail_loud budgets:
@@ -543,6 +547,177 @@ describe('M22 slice 3 edge audit (#259)', () => {
       assert.equal(exceeded.length, 1);
       assert.equal(exceeded[0].source, 'atom_reported_turns');
       assert.equal(exceeded[0].reported_turns, 99);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('M22 slice 4 edge audit (#261)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const readState = (root) => JSON.parse(readFileSync(
+    resolve(root, '.as-xflow', 'workflow-state.json'), 'utf8'));
+  const execPhases = (cap, gate = { type: 'skip', on_fail: 'stop' }) => [{
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate,
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+
+  test('rerun preparation preserves budget counters', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-rerun-'));
+    try {
+      const changeId = 'chg-m22s4-rerun';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      const phases = execPhases(1);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      // A rerun is an explicit re-entry that burns budget, not a
+      // counter reset: at cap it still fail-louds until override.
+      prepareWorkflowRerun({ workflow: WORKFLOW, phases, projectRoot, changeId, phaseId: 'execute' });
+      assert.equal(readState(projectRoot).phase_attempts.execute, 1);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry, { budget_override: 'execute' }).run(),
+        /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('workflow-state round-trip preserves executor fields; corrupt state fails loud', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-wsstate-'));
+    try {
+      const stateDir = resolve(projectRoot, '.as-xflow');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(resolve(stateDir, 'workflow-state.json'), JSON.stringify({
+        change_id: 'chg-x', phase_attempts: { execute: 6 },
+        last_completed_phase: 'plan', rerun: { phase_id: 'execute' },
+      }), 'utf8');
+      saveWorkflowState(projectRoot, loadWorkflowState(projectRoot, { changeId: 'chg-x' }));
+      const after = readState(projectRoot);
+      assert.deepEqual(after.phase_attempts, { execute: 6 });
+      assert.deepEqual(after.rerun, { phase_id: 'execute' });
+      writeFileSync(resolve(stateDir, 'workflow-state.json'), '[]', 'utf8');
+      assert.throws(() => loadWorkflowState(projectRoot), /workflow_state_corrupt/);
+      assert.throws(
+        () => prepareWorkflowRerun({
+          workflow: WORKFLOW, phases: execPhases(1), projectRoot, changeId: 'chg-x', phaseId: 'execute',
+        }),
+        /workflow_state_corrupt/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('non-object state JSON and deleted status.json do not reset counters', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-state-'));
+    try {
+      const changeId = 'chg-m22s4-state';
+      const changeRoot = seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      const phases = execPhases(1);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      // Deleting status.json alone must not reset the cap counter.
+      rmSync(resolve(changeRoot, 'status.json'));
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      // Valid-JSON non-objects are corrupt, not a fresh start.
+      for (const raw of ['[]', '123', 'null']) {
+        writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'), raw, 'utf8');
+        await assert.rejects(
+          () => makeExecutor(projectRoot, changeId, phases, registry).run(),
+          /workflow_state_corrupt/);
+      }
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('human gate approval is scoped to its change', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-gate-'));
+    try {
+      seedChange(projectRoot, 'chg-a');
+      seedChange(projectRoot, 'chg-b');
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true }; }`);
+      const phases = execPhases(6, { type: 'human', on_fail: 'stop' });
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-a', phases, registry).run(), /gate_failed/);
+      const gateFile = resolve(projectRoot, '.as-xflow', 'pending-gates', 'execute.json');
+      const gate = JSON.parse(readFileSync(gateFile, 'utf8'));
+      assert.equal(gate.change_id, 'chg-a');
+      gate.status = 'approved';
+      writeFileSync(gateFile, JSON.stringify(gate), 'utf8');
+      await makeExecutor(projectRoot, 'chg-a', phases, registry).run();
+      // The next change in the same project pauses again instead of
+      // inheriting chg-a's approval.
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-b', phases, registry).run(), /gate_failed/);
+      assert.equal(JSON.parse(readFileSync(gateFile, 'utf8')).change_id, 'chg-b');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('usage containers merge; malformed values are ignored, not coerced', () => {
+    assert.equal(extractTokenUsage({ tokens: 1, usage: { turns: 99 } }).turns, 99);
+    assert.equal(extractTokenUsage({ usage: { turns: '' } }), null);
+    assert.equal(extractTokenUsage({ usage: { turns: [99] } }), null);
+    assert.equal(extractTokenUsage({ usage: { turns: true } }), null);
+    assert.equal(extractTokenUsage({ usage: { turns: '99' } }).turns, 99);
+    assert.equal(extractTokenUsage({ usage: { turns: -5 } }), null);
+  });
+
+  test('gate atom turns are checked and land in the ledger', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-gateturns-'));
+    try {
+      const changeId = 'chg-m22s4-gateturns';
+      seedChange(projectRoot, changeId);
+      const mockDir = resolve(projectRoot, 'mock-atoms');
+      mkdirSync(mockDir, { recursive: true });
+      writeFileSync(resolve(mockDir, 'a.mjs'),
+        `export default async function run() { return { ok: true }; }`, 'utf8');
+      writeFileSync(resolve(mockDir, 'g.mjs'),
+        `export default async function run() { return { ok: true, usage: { turns: 99 } }; }`, 'utf8');
+      const registry = { atoms: {
+        'I6a.tdd.run': { track: 'lite', type: 'js', module: resolve(mockDir, 'a.mjs') },
+        'G.test': { track: 'lite', type: 'js', module: resolve(mockDir, 'g.mjs') },
+      } };
+      const phases = execPhases(6, { type: 'deterministic', atom: 'G.test', on_fail: 'stop' });
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, phases, registry).run(), /phase_budget_exceeded/);
+      const ledger = readFileSync(
+        resolve(projectRoot, '.as-xflow', 'phase-cost-ledger.jsonl'), 'utf8')
+        .trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(ledger.at(-1).turns, 99, 'turns-only report reaches the ledger');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('unknown override phase names warn; mixed bare+named flags apply to all', async () => {
+    assert.deepEqual(
+      budgetOverrideUnknownPhases({ budget_override: 'excute' }, ['execute']), ['excute']);
+    assert.deepEqual(
+      budgetOverrideUnknownPhases({ budget_override: '' }, ['execute']), ['']);
+    assert.deepEqual(
+      budgetOverrideUnknownPhases({ budget_override: 'execute' }, ['execute']), []);
+    assert.equal(budgetOverrideApplies({ budget_override: [true, 'execute'] }, 'verify'), true);
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s4-unknown-'));
+    try {
+      const changeId = 'chg-m22s4-unknown';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(1), registry,
+          { budget_override: 'excute' }).run(),
+        /atom_failed/);
+      const unknown = readLog(projectRoot).filter((e) => e.kind === 'budget_override_unknown');
+      assert.equal(unknown.length, 1);
+      assert.deepEqual(unknown[0].unknown_phases, ['excute']);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }

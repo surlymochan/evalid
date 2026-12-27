@@ -27,7 +27,13 @@ const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'ca
 function pickNumber(source, keys) {
   if (!source || typeof source !== 'object') return null;
   for (const key of keys) {
-    const value = Number(source[key]);
+    const raw = source[key];
+    // M22 slice 4 (#261): only real numbers and plain numeric strings
+    // count. Number() coercion turned '' into 0, true into 1 and [99]
+    // into 99 — malformed reports must be ignored, not reinterpreted.
+    const value = typeof raw === 'number'
+      ? raw
+      : (typeof raw === 'string' && /^-?\d+(\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
     if (Number.isFinite(value) && value >= 0) return value;
   }
   return null;
@@ -57,31 +63,41 @@ function pickBareNumber(source, key) {
  */
 export function extractTokenUsage(result) {
   if (!result || typeof result !== 'object') return null;
-  const containers = [result, result.usage, result.token_usage, result.metrics];
-  for (const container of containers) {
-    if (!container || typeof container !== 'object') continue;
-    const input = pickNumber(container, INPUT_KEYS) ?? pickBareNumber(container, 'input');
-    const output = pickNumber(container, OUTPUT_KEYS) ?? pickBareNumber(container, 'output');
-    const cacheRead = pickNumber(container, CACHE_READ_KEYS);
-    const cacheWrite = pickNumber(container, CACHE_WRITE_KEYS);
-    const turns = pickNumber(container, TURNS_KEYS);
-    let total = pickNumber(container, TOTAL_KEYS);
-    if (total === null && (input !== null || output !== null || cacheRead !== null || cacheWrite !== null)) {
-      total = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0);
+  const containers = [result, result.usage, result.token_usage, result.metrics]
+    .filter((container) => container && typeof container === 'object');
+  // M22 slice 4 (#261): merge across containers, first non-null per
+  // field. Returning the first container with any field let a stray
+  // top-level { tokens: 1 } shadow usage.turns and evade the
+  // phase-budget check.
+  const pickAcross = (keys, bareKey = null) => {
+    for (const container of containers) {
+      const value = pickNumber(container, keys)
+        ?? (bareKey ? pickBareNumber(container, bareKey) : null);
+      if (value !== null) return value;
     }
-    // M22 slice 3 (#259): turns alone is a usable report — an atom
-    // that reports only { turns } must still feed the phase-budget
-    // check, not be dropped for lack of token counts.
-    if (total !== null || input !== null || output !== null || turns !== null) {
-      return {
-        input: input || 0,
-        output: output || 0,
-        cache_read: cacheRead || 0,
-        cache_write: cacheWrite || 0,
-        turns: turns || 0,
-        total: total || 0,
-      };
-    }
+    return null;
+  };
+  const input = pickAcross(INPUT_KEYS, 'input');
+  const output = pickAcross(OUTPUT_KEYS, 'output');
+  const cacheRead = pickAcross(CACHE_READ_KEYS);
+  const cacheWrite = pickAcross(CACHE_WRITE_KEYS);
+  const turns = pickAcross(TURNS_KEYS);
+  let total = pickAcross(TOTAL_KEYS);
+  if (total === null && (input !== null || output !== null || cacheRead !== null || cacheWrite !== null)) {
+    total = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0);
+  }
+  // M22 slice 3 (#259): turns alone is a usable report — an atom
+  // that reports only { turns } must still feed the phase-budget
+  // check, not be dropped for lack of token counts.
+  if (total !== null || input !== null || output !== null || turns !== null) {
+    return {
+      input: input || 0,
+      output: output || 0,
+      cache_read: cacheRead || 0,
+      cache_write: cacheWrite || 0,
+      turns: turns || 0,
+      total: total || 0,
+    };
   }
   return null;
 }
@@ -144,7 +160,9 @@ export function buildPhaseCostReport({ phases = [], wallClockMs = null, toleranc
     (acc, entry) => (entry.tokens ? addTokenUsage(acc, entry.tokens) : acc),
     emptyTokenUsage(),
   );
-  const anyTokens = entries.some((entry) => entry.tokens && entry.tokens.total > 0);
+  // M22 slice 4 (#261): a turns-only report is still accounting
+  // evidence; gating on total > 0 dropped it from the report/ledger.
+  const anyTokens = entries.some((entry) => entry.tokens && (entry.tokens.total > 0 || entry.tokens.turns > 0));
 
   return {
     workflow_run_id: workflowRunId || null,
