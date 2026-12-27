@@ -13,6 +13,7 @@ import {
 import { extractTokenUsage } from '../src/core/phase-cost.js';
 import { prepareWorkflowRerun } from '../src/core/workflow-rerun.js';
 import { loadWorkflowState, saveWorkflowState } from '../src/core/workflow-state.js';
+import { load as loadWorkflow } from '../src/core/workflow-loader.js';
 
 // M22 slice 1 (#255): hard phase-budget enforcement.
 // - execute / tdd-green / verify-consistency carry fail_loud budgets:
@@ -827,6 +828,86 @@ describe('M22 slice 5 alias/reporting audit (#263)', () => {
           /invalid change_id/, `change_id ${JSON.stringify(bad)} rejected`);
       }
       assert.equal(existsSync(resolve(projectRoot, 'specs', 'escape')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('M22 slice 6 counter-alias audit (#265)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap, id = 'execute') => [{
+    id, label: id, required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+
+  test('editing one counter file down does not refund entries (mirror max-merge)', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s6-maxmerge-'));
+    try {
+      const changeId = 'chg-m22s6-maxmerge';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /atom_failed/);
+      // Mirror still holds execute=1; hand-editing the state
+      // counter back to 0 used to re-run the atom past the cap.
+      const stateFile = resolve(projectRoot, '.as-xflow', 'workflow-state.json');
+      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      state.phase_attempts.execute = 0;
+      writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+      // Symmetric: editing the mirror down leaves the state value.
+      const statusFile = resolve(projectRoot, 'specs', 'changes', changeId, 'status.json');
+      const status = JSON.parse(readFileSync(statusFile, 'utf8'));
+      status.phase_attempts.execute = 0;
+      writeFileSync(statusFile, JSON.stringify(status, null, 2), 'utf8');
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+      // Explicit override still resets on the record.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(1), registry, { budget_override: 'execute' }).run(),
+        /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('a phase id of __proto__ persists its counter and hits the cap', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s6-proto-'));
+    try {
+      const changeId = 'chg-m22s6-proto';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1, '__proto__'), registry).run(), /atom_failed/);
+      const state = JSON.parse(readFileSync(
+        resolve(projectRoot, '.as-xflow', 'workflow-state.json'), 'utf8'));
+      assert.equal(state.phase_attempts['__proto__'], 1, 'counter persisted as own property');
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1, '__proto__'), registry).run(), /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('duplicate phase ids are rejected by executor and loader', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s6-dup-'));
+    try {
+      const changeId = 'chg-m22s6-dup';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      const phases = [...execPhases(1), ...execPhases(1)];
+      assert.throws(() => makeExecutor(projectRoot, changeId, phases, registry), /duplicate phase id/);
+      const yamlFile = resolve(projectRoot, 'dup.yaml');
+      writeFileSync(yamlFile, [
+        'name: dup', 'version: 1', 'track: lite', 'requires: {}', 'phases:',
+        '  - id: execute', '    label: a', '    required: true', '    atoms: []',
+        '  - id: execute', '    label: b', '    required: true', '    atoms: []', '',
+      ].join('\n'), 'utf8');
+      assert.throws(() => loadWorkflow(yamlFile, { skipRuntimeChecks: true }), /Duplicate phase id "execute"/);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }
