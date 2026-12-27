@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 
@@ -29,7 +29,11 @@ function saveExecutorState(stateFile, state) {
   mkdirSync(dirname(stateFile), { recursive: true });
   // Atomic write-then-rename, same as the executor's saveState.
   const tmp = `${stateFile}.tmp-${process.pid}-${randomUUID()}`;
-  writeFileSync(tmp, `${JSON.stringify({ ...state, updated_at: nowIso() }, null, 2)}\n`, 'utf8');
+  const fd = openSync(tmp, 'w');
+  try {
+    writeSync(fd, `${JSON.stringify({ ...state, updated_at: nowIso() }, null, 2)}\n`);
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
   renameSync(tmp, stateFile);
 }
 
