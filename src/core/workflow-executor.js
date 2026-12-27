@@ -48,10 +48,14 @@
  * cap (M22 slice 2, #257); a fail-loud stop itself burns no entry. Atom-reported turns (phase-cost ledger) are checked
  * against the same cap after atoms run: exceeding it logs
  * `budget_exceeded` with source `atom_reported_turns` and, on
- * fail_loud phases, stops the run.
+ * fail_loud phases, stops the run. M22 slice 3 (#259): precondition
+ * failures burn no entry; state writes are atomic and a corrupt
+ * state file stops loud instead of silently resetting counters;
+ * one active run per project (pid run lock, stale locks taken
+ * over); turns-only atom usage reports feed the budget check.
  */
 
-import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync } from 'fs';
+import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -360,7 +364,70 @@ export class WorkflowExecutor {
     }
   }
 
+  // M22 slice 3 (#259): one active run per project. The server
+  // guards its own run keys, but two CLI processes (or two server
+  // runs of different workflows in one project) could enter the
+  // same phase concurrently: both counted from the same prior
+  // attempts, the atom ran twice under a cap of 1, and the counter
+  // lost an update. The lock is a pid+run_id file created O_EXCL;
+  // a lock whose owner pid is dead (killed driver) is taken over,
+  // a live owner fails loud with its identity. Released on every
+  // run() exit path, including human-gate pauses.
+  acquireRunLock() {
+    const lockFile = resolve(this.projectRoot, '.as-xflow', 'workflow.lock');
+    mkdirSync(dirname(lockFile), { recursive: true });
+    const owner = {
+      pid: process.pid,
+      run_id: this.runtime.workflowRunId,
+      change_id: this.changeId || null,
+      started_at: new Date().toISOString(),
+    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        writeFileSync(lockFile, JSON.stringify(owner, null, 2), { flag: 'wx' });
+        this.runLockFile = lockFile;
+        return;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+      }
+      let existing = null;
+      try { existing = JSON.parse(readFileSync(lockFile, 'utf8')); } catch { existing = null; }
+      const ownerPid = Number(existing?.pid);
+      let ownerAlive = false;
+      if (Number.isInteger(ownerPid) && ownerPid > 0) {
+        try { process.kill(ownerPid, 0); ownerAlive = true; }
+        catch (error) { ownerAlive = error?.code === 'EPERM'; }
+      }
+      if (ownerAlive) {
+        this.fail(null, 'workflow_run_locked',
+          `another run is active in this project (pid ${ownerPid}, run ${existing?.run_id || 'unknown'}, `
+          + `started ${existing?.started_at || 'unknown'}); wait for it or, if that pid is not a workflow run, delete ${lockFile}`);
+      }
+      // Stale lock (owner dead or unreadable): take over.
+      try { unlinkSync(lockFile); } catch { /* raced removal; retry create */ }
+    }
+    this.fail(null, 'workflow_run_locked', `could not acquire ${lockFile}`);
+  }
+
+  releaseRunLock() {
+    if (!this.runLockFile) return;
+    try {
+      const existing = JSON.parse(readFileSync(this.runLockFile, 'utf8'));
+      if (existing?.run_id === this.runtime.workflowRunId) unlinkSync(this.runLockFile);
+    } catch { /* already gone or replaced; nothing to release */ }
+    this.runLockFile = null;
+  }
+
   async run() {
+    this.acquireRunLock();
+    try {
+      return await this.runInner();
+    } finally {
+      this.releaseRunLock();
+    }
+  }
+
+  async runInner() {
     this.runtime.workflowStartedAtMs = Date.now();
     this.runtime.currentPhaseTokens = emptyTokenUsage();
     const state = this.loadState();
@@ -469,6 +536,20 @@ export class WorkflowExecutor {
         continue;
       }
 
+      // Preconditions (M22 slice 3, #259): checked before the budget
+      // counter — a phase whose precondition fails was never entered,
+      // so it must not burn an entry (same rule as condition/lite
+      // skips above); otherwise repeated resumes exhaust the cap and
+      // the budget stop masks the precondition root cause.
+      if (phase.preconditions?.length > 0) {
+        const precondOk = this.checkPreconditions(phase.preconditions);
+        if (!precondOk) {
+          this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+          this.fail(phase, 'precondition_failed');
+          return;
+        }
+      }
+
       // M21 slice 1 (#246): phase turn budget. One attempt per workflow
       // invocation entering the phase (resumes included), persisted in
       // workflow state so a stop-loop across driver turns is visible to
@@ -571,16 +652,6 @@ export class WorkflowExecutor {
               return;
             }
           }
-        }
-      }
-
-      // Preconditions
-      if (phase.preconditions?.length > 0) {
-        const precondOk = this.checkPreconditions(phase.preconditions);
-        if (!precondOk) {
-          this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
-          this.fail(phase, 'precondition_failed');
-          return;
         }
       }
 
@@ -1171,8 +1242,22 @@ export class WorkflowExecutor {
 
   loadState() {
     if (existsSync(this.stateFile)) {
+      let parsed;
       try {
-        const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'));
+        parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'));
+      } catch {
+        // M22 slice 3 (#259): an unparseable state file must not
+        // silently reset resume position and phase-budget counters
+        // (a crash mid-write used to evade a fail-loud cap with no
+        // warning). Preserve the corrupt bytes for forensics and
+        // stop loud; deleting the file is the explicit fresh start.
+        const preserved = `${this.stateFile}.corrupt-${Date.now()}`;
+        try { renameSync(this.stateFile, preserved); } catch { /* keep original path in message */ }
+        this.fail(null, 'workflow_state_corrupt',
+          `${this.stateFile} is not valid JSON (preserved as ${preserved}); `
+          + 'inspect it, then delete it to start fresh — budget counters were not silently reset');
+      }
+      {
         if (this.changeId && parsed?.change_id && parsed.change_id !== this.changeId) {
           return {
             workflow: this.workflow.name,
@@ -1199,10 +1284,6 @@ export class WorkflowExecutor {
           return parsed;
         }
         return parsed;
-      } catch (error) {
-        if (error instanceof Error && /workflow_integrity_mismatch/.test(error.message)) {
-          throw error;
-        }
       }
     }
     return {
@@ -1214,13 +1295,21 @@ export class WorkflowExecutor {
     };
   }
 
+  // M22 slice 3 (#259): write-then-rename so a crash/kill mid-write
+  // can never leave a truncated state file behind (which used to
+  // silently reset budget counters on the next load).
+  writeJsonAtomic(file, value) {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    writeFileSync(tmp, JSON.stringify(value, null, 2));
+    renameSync(tmp, file);
+  }
+
   saveState(state) {
-    mkdirSync(dirname(this.stateFile), { recursive: true });
     const payload = { ...state, updated_at: new Date().toISOString() };
     payload.workflow_integrity = this.workflowManifest;
-    writeFileSync(this.stateFile, JSON.stringify(payload, null, 2));
+    this.writeJsonAtomic(this.stateFile, payload);
     if (this.changeStatusFile) {
-      mkdirSync(dirname(this.changeStatusFile), { recursive: true });
       let existingStatus = {};
       if (existsSync(this.changeStatusFile)) {
         try {
@@ -1229,10 +1318,10 @@ export class WorkflowExecutor {
           existingStatus = {};
         }
       }
-      writeFileSync(this.changeStatusFile, JSON.stringify({
+      this.writeJsonAtomic(this.changeStatusFile, {
         ...existingStatus,
         ...payload,
-      }, null, 2));
+      });
     }
   }
 

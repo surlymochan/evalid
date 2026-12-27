@@ -69,7 +69,10 @@ export function extractTokenUsage(result) {
     if (total === null && (input !== null || output !== null || cacheRead !== null || cacheWrite !== null)) {
       total = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0);
     }
-    if (total !== null || input !== null || output !== null) {
+    // M22 slice 3 (#259): turns alone is a usable report — an atom
+    // that reports only { turns } must still feed the phase-budget
+    // check, not be dropped for lack of token counts.
+    if (total !== null || input !== null || output !== null || turns !== null) {
       return {
         input: input || 0,
         output: output || 0,

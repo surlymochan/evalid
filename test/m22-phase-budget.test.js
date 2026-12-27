@@ -409,3 +409,142 @@ phases:
     }
   });
 });
+
+describe('M22 slice 3 edge audit (#259)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const readState = (root) => JSON.parse(readFileSync(
+    resolve(root, '.as-xflow', 'workflow-state.json'), 'utf8'));
+
+  test('precondition failure burns no entry and never masks as budget stop', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s3-precond-'));
+    try {
+      const changeId = 'chg-m22s3-precond';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'B3.status.transition',
+        `export default async function run() { return { ok: true }; }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 2, budget_action: 'fail_loud',
+        preconditions: [{ phase_artifact: 'specs/changes/${change_id}/missing.md', predicate: 'exists' }],
+        atoms: [{ id: 'B3.status.transition' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      // Three resumes against the failing precondition (cap 2): every
+      // stop is precondition_failed, never phase_budget_exceeded.
+      for (let i = 0; i < 3; i += 1) {
+        await assert.rejects(
+          () => makeExecutor(projectRoot, changeId, phases, registry).run(),
+          /precondition_failed/);
+      }
+      assert.equal(
+        existsSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json')), false,
+        'no entry was persisted for a phase that was never entered');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('corrupt state file stops loud instead of silently resetting counters', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s3-corrupt-'));
+    try {
+      const changeId = 'chg-m22s3-corrupt';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false, error: 'still red' }; }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 1, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry).run(), /atom_failed/);
+      assert.equal(readState(projectRoot).phase_attempts.execute, 1);
+      // Simulate a crash mid-write: truncated JSON at the cap.
+      const stateFile = resolve(projectRoot, '.as-xflow', 'workflow-state.json');
+      const raw = readFileSync(stateFile, 'utf8');
+      writeFileSync(stateFile, raw.slice(0, Math.floor(raw.length / 2)), 'utf8');
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry).run(),
+        /workflow_state_corrupt/);
+      // Atom did not re-run under a silently reset counter.
+      assert.equal(readLog(projectRoot).filter((e) => e.kind === 'atom_run').length, 1);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('concurrent run in one project is locked out; stale lock is taken over', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s3-lock-'));
+    try {
+      const changeId = 'chg-m22s3-lock';
+      seedChange(projectRoot, changeId);
+      const marker = resolve(projectRoot, 'marker.txt');
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `import { appendFileSync } from 'node:fs';
+         export default async function run() {
+           appendFileSync('${marker}', 'x');
+           await new Promise((r) => setTimeout(r, 300));
+           return { ok: false, error: 'still red' };
+         }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 1, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      const results = await Promise.allSettled([
+        makeExecutor(projectRoot, changeId, phases, registry).run(),
+        makeExecutor(projectRoot, changeId, phases, registry).run(),
+      ]);
+      const reasons = results.map((r) => (r.status === 'rejected' ? r.reason.message : 'ok'));
+      assert.equal(reasons.filter((m) => /atom_failed/.test(m)).length, 1);
+      assert.equal(reasons.filter((m) => /workflow_run_locked/.test(m)).length, 1);
+      assert.equal(readFileSync(marker, 'utf8').length, 1, 'atom ran once under cap 1');
+      assert.equal(readState(projectRoot).phase_attempts.execute, 1);
+      // Lock released after the run; a stale lock (dead pid) left by a
+      // killed driver is taken over instead of bricking resume.
+      const lockFile = resolve(projectRoot, '.as-xflow', 'workflow.lock');
+      assert.equal(existsSync(lockFile), false, 'lock released on exit');
+      writeFileSync(lockFile, JSON.stringify({
+        pid: 999999, run_id: 'wf_dead', started_at: '2026-01-01T00:00:00Z',
+      }), 'utf8');
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry,
+          { budget_override: 'execute' }).run(),
+        /atom_failed/, 'stale lock taken over, run proceeds');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('atom-reported turns without token counts still enforce the cap', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s3-turns-'));
+    try {
+      const changeId = 'chg-m22s3-turns';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'B3.status.transition',
+        `export default async function run() {
+           return { ok: true, usage: { turns: 99 } };
+         }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 6, budget_action: 'fail_loud',
+        atoms: [{ id: 'B3.status.transition' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, phases, registry).run(),
+        /phase_budget_exceeded/);
+      const exceeded = readLog(projectRoot).filter((e) => e.kind === 'budget_exceeded');
+      assert.equal(exceeded.length, 1);
+      assert.equal(exceeded[0].source, 'atom_reported_turns');
+      assert.equal(exceeded[0].reported_turns, 99);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
