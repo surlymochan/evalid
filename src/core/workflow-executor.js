@@ -1367,19 +1367,24 @@ export class WorkflowExecutor {
             last_completed_phase: null,
           };
         }
-        // M22 slice 4 (#261): a missing status.json no longer
-        // resets state that belongs to this change — deleting one
-        // of the two state files was a silent counter reset. Only
-        // unattributable legacy state (no change_id) with no status
-        // file still starts fresh.
-        if (this.changeId && !parsed?.change_id
-          && this.changeStatusFile && !existsSync(this.changeStatusFile)) {
+        // M22 slice 4 (#261): a missing status.json still resets
+        // the resume position of stale global state (the change was
+        // never initialized or was deleted), but the phase-budget
+        // counters of this change carry over — deleting one of the
+        // two state files was a silent counter reset past a
+        // fail-loud cap. Unattributable legacy state (no change_id)
+        // starts fully fresh as before.
+        if (this.changeStatusFile && !existsSync(this.changeStatusFile)) {
           return {
             workflow: this.workflow.name,
             change_id: this.changeId,
             started_at: new Date().toISOString(),
             completed_phases: [],
             last_completed_phase: null,
+            ...(this.changeId && parsed?.change_id === this.changeId
+              && parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
+              ? { phase_attempts: parsed.phase_attempts }
+              : {}),
           };
         }
         if (
