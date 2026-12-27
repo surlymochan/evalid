@@ -1551,7 +1551,12 @@ export class WorkflowExecutor {
 
   saveState(state) {
     const payload = { ...state, updated_at: new Date().toISOString() };
-    payload.workflow_integrity = this.workflowManifest;
+    // Stamp digests only: the full execution_policy stays in the
+    // workflow_started log event. Stamping it into state also
+    // mirrors it into specs/changes/<id>/status.json, where its
+    // ~200 lines blew the J6 CR loop budget in demo projects
+    // (M22 slice 5, #263, first CI run).
+    payload.workflow_integrity = { ...this.workflowManifest, execution_policy: undefined };
     this.writeJsonAtomic(this.stateFile, payload);
     if (this.changeStatusFile) {
       let existingStatus = {};
