@@ -103,9 +103,52 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     atoms: atomEntries,
   };
 
+  // M22 slice 5 (#263): the manifest digest above never covered the
+  // budget policy — editing turn_budget / budget_action (or adding
+  // lite_skip / a condition) in the workflow YAML mid-change left
+  // the digest unchanged, so the executor's integrity check waved
+  // a raised cap straight past a fail-loud stop. The policy gets
+  // its own digest, stamped into state alongside the manifest and
+  // checked on resume. It is deliberately NOT folded into `digest`:
+  // changing that formula would brick every in-flight change on
+  // upgrade; a legacy state without a policy digest is accepted
+  // once and stamped on its next save. Values are normalized the
+  // way the executor reads them (phaseTurnBudget /
+  // phaseBudgetAction), so a no-op YAML edit (absent vs explicit
+  // auto_advance) does not trip the check.
+  const executionPolicy = phases.map((phase) => {
+    const budget = phase?.turn_budget;
+    const turnBudget = Number.isInteger(budget) && budget > 0 ? budget : null;
+    return {
+      id: phase.id,
+      turn_budget: turnBudget,
+      budget_action: turnBudget
+        ? (phase?.budget_action === 'fail_loud' ? 'fail_loud' : 'auto_advance')
+        : null,
+      lite_skip: phase?.lite_skip === true,
+      condition: phase?.condition
+        ? {
+          input_field: phase.condition.input_field || null,
+          equals: phase.condition.equals ?? null,
+        }
+        : null,
+      preconditions: (phase?.preconditions || []).map((pre) => ({
+        phase_artifact: pre?.phase_artifact || null,
+        predicate: pre?.predicate || null,
+      })),
+      atoms: (phase?.atoms || []).map((atomRef) => ({
+        id: atomRef.id,
+        lite_skip: atomRef.lite_skip === true,
+        skip_when_local_only: atomRef.skip_when_local_only === true,
+      })),
+    };
+  });
+
   return {
     ...body,
     workflow_path: workflowPath ? resolve(workflowPath) : null,
     digest: hashPayload(body),
+    execution_policy: executionPolicy,
+    execution_policy_digest: hashPayload(executionPolicy),
   };
 }

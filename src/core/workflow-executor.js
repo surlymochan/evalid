@@ -59,9 +59,19 @@
  * are scoped to their change; gate-atom turns are checked too;
  * unknown --budget-override phase names warn instead of silently
  * doing nothing.
+ * M22 slice 5 (#263): the budget policy itself (turn_budget /
+ * budget_action / skip markers) is integrity-checked on resume,
+ * so raising a cap in the workflow YAML mid-change stops loud
+ * instead of waving past a fail-loud stop; deleting
+ * workflow-state.json or switching changes A→B→A restores the
+ * counters from the status.json mirror instead of resetting
+ * them; a Python atom's non-zero exit can no longer be overridden
+ * by an {"ok":true} stdout, and log lines before its JSON report
+ * no longer drop reported turns; change ids with path separators
+ * are rejected instead of writing status outside specs/changes/.
  */
 
-import { appendFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -188,6 +198,21 @@ export class WorkflowExecutor {
     this.workflowManifest = buildWorkflowManifest({ workflowPath, workflow, phases, registry });
     this.projectRoot = projectRoot || process.cwd();
     this.changeId = changeId || input.change_id || process.env.CHANGE_ID;
+    // M22 slice 5 (#263): the change id becomes a path segment
+    // (specs/changes/<id>/status.json). An id with separators or a
+    // dot segment (`../escape`, `..`) wrote status outside
+    // specs/changes/ and aliased another change's mirror — reject
+    // it loud instead of normalizing silently, so the driver sees
+    // the id they actually passed is not the id on disk.
+    if (this.changeId != null
+      && (typeof this.changeId !== 'string'
+        || this.changeId.trim() === ''
+        || this.changeId === '.' || this.changeId === '..'
+        || /[/\\\0]/.test(this.changeId))) {
+      throw new Error(
+        `invalid change_id ${JSON.stringify(this.changeId)}: `
+        + 'must be a single path segment (no "/", "\\", "." or "..")');
+    }
     this.input = input;
     this.exitOnFailure = exitOnFailure;
     this.stateFile = resolve(this.projectRoot, '.as-xflow', 'workflow-state.json');
@@ -331,7 +356,10 @@ export class WorkflowExecutor {
         };
         status.next_action = 'Archive complete (local-only; remote publish/PR skipped).';
       }
-      writeFileSync(this.changeStatusFile, JSON.stringify(status, null, 2));
+      // Atomic like saveState (M22 slice 5, #263): a crash during
+      // this direct write truncated status.json, and the next
+      // saveState silently overwrote the corrupt mirror.
+      this.writeJsonAtomic(this.changeStatusFile, status);
     } catch {
       // Gate checks surface any real bookkeeping gap.
     }
@@ -1050,8 +1078,26 @@ export class WorkflowExecutor {
         encoding: 'utf8',
       });
       const stdout = result.stdout || '';
+      // M22 slice 5 (#263): atoms that print log lines before their
+      // JSON report used to lose the report entirely (whole-stdout
+      // JSON.parse failed), silently dropping reported turns from
+      // the budget check. Fall back to the last stdout line that
+      // parses as a JSON object.
       let parsed = {};
-      try { parsed = JSON.parse(stdout.trim()); } catch { parsed = { ok: result.status === 0 }; }
+      try {
+        const whole = JSON.parse(stdout.trim());
+        if (whole && typeof whole === 'object' && !Array.isArray(whole)) parsed = whole;
+      } catch {
+        for (const line of stdout.trim().split('\n').reverse()) {
+          try {
+            const candidate = JSON.parse(line.trim());
+            if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+              parsed = candidate;
+              break;
+            }
+          } catch { /* keep scanning upward */ }
+        }
+      }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
       // M20 slice 1 (#236): a failing gate atom's stdout carries the
       // [FAIL] check lines the driver needs to act; truncating to 120
@@ -1059,7 +1105,12 @@ export class WorkflowExecutor {
       if (result.status !== 0 && stdout.trim()) {
         console.log(stdout.trim().slice(0, 4000));
       }
-      const output = { ok: result.status === 0, ...parsed };
+      // M22 slice 5 (#263): the exit code is authoritative — a
+      // non-zero exit printing {"ok":true} used to override the
+      // failure (parsed spread after ok), waving a failed atom or
+      // gate through and dodging the retry entries the budget
+      // counts. {"ok":false} on a zero exit still fails the atom.
+      const output = { ...parsed, ok: result.status === 0 && parsed.ok !== false };
       if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
         output.stdout_tail = stdout.trim().slice(-2000);
       }
@@ -1111,7 +1162,13 @@ export class WorkflowExecutor {
         runtime: this.runtime,
       });
       const normalized = output && typeof output === 'object' ? output : { ok: true, value: output };
-      const finalOutput = { ok: normalized.ok !== false, ...normalized };
+      // M22 slice 5 (#263): normalize ok to a real boolean — a
+      // malformed ok: 'false' / 0 spread after the computed value
+      // used to read as truthy/falsy by accident, not by intent.
+      const finalOutput = {
+        ...normalized,
+        ok: normalized.ok !== false && normalized.ok !== 'false' && normalized.ok !== 0,
+      };
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
         ...logBase,
@@ -1141,7 +1198,13 @@ export class WorkflowExecutor {
         atomDef: { id: atomRef.id, ...def },
       });
       const normalized = output && typeof output === 'object' ? output : { ok: true, value: output };
-      const finalOutput = { ok: normalized.ok !== false, ...normalized };
+      // M22 slice 5 (#263): normalize ok to a real boolean — a
+      // malformed ok: 'false' / 0 spread after the computed value
+      // used to read as truthy/falsy by accident, not by intent.
+      const finalOutput = {
+        ...normalized,
+        ok: normalized.ok !== false && normalized.ok !== 'false' && normalized.ok !== 0,
+      };
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
         ...logBase,
@@ -1359,14 +1422,22 @@ export class WorkflowExecutor {
       }
       {
         if (this.changeId && parsed?.change_id && parsed.change_id !== this.changeId) {
-          return {
-            workflow: this.workflow.name,
-            change_id: this.changeId,
-            started_at: new Date().toISOString(),
-            completed_phases: [],
-            last_completed_phase: null,
-          };
+          // M22 slice 5 (#263): switching changes A→B→A used to
+          // reset A's counters — the global state file held B's,
+          // and A's own status.json mirror was never consulted.
+          // Restore this change's counters from its mirror (resume
+          // position still starts fresh, as before).
+          return this.freshStateWithMirrorCounters();
         }
+        // M22 slice 5 (#263): integrity is checked before the
+        // missing-status branch below — deleting status.json used
+        // to skip the digest check entirely, so a workflow edit
+        // (raised cap) plus one deleted file bypassed it. The
+        // budget-policy digest (turn_budget / budget_action / skip
+        // markers) is checked the same way when the stored state
+        // carries one; legacy state without it is stamped on the
+        // next save.
+        this.checkIntegrityDigests(parsed?.workflow_integrity, 'state');
         // M22 slice 4 (#261): a missing status.json still resets
         // the resume position of stale global state (the change was
         // never initialized or was deleted), but the phase-budget
@@ -1387,22 +1458,70 @@ export class WorkflowExecutor {
               : {}),
           };
         }
-        if (
-          parsed?.workflow_integrity?.digest
-          && parsed.workflow_integrity.digest !== this.workflowManifest.digest
-        ) {
-          this.fail(null, 'workflow_integrity_mismatch', `state digest ${parsed.workflow_integrity.digest} != current ${this.workflowManifest.digest}`);
-          return parsed;
+        // M22 slice 5 (#263): the phase_attempts field itself
+        // deleted from an otherwise-valid state file is the same
+        // one-file reset in miniature — restore from the mirror.
+        if (this.changeId && parsed?.change_id === this.changeId
+          && !(parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
+            && !Array.isArray(parsed.phase_attempts))) {
+          const mirror = this.mirrorCounters();
+          if (mirror) parsed.phase_attempts = mirror;
         }
         return parsed;
       }
     }
+    // M22 slice 5 (#263): deleting workflow-state.json alone used
+    // to reset the counters even though saveState mirrors them
+    // into this change's status.json — the symmetric half of the
+    // slice-4 deleted-status.json fix. A fresh start now means
+    // deleting both files (or --budget-override on the record).
+    return this.freshStateWithMirrorCounters();
+  }
+
+  // Stored manifest vs current: structural digest (pre-existing)
+  // plus the budget-policy digest (M22 slice 5, #263). Absent
+  // digests are legacy state and pass; present-but-different
+  // stops loud — a mid-change workflow edit must be an explicit
+  // operator act (rerun preparation clears the stamp), never a
+  // silent cap raise past a fail-loud stop.
+  checkIntegrityDigests(stored, source) {
+    if (stored?.digest && stored.digest !== this.workflowManifest.digest) {
+      this.fail(null, 'workflow_integrity_mismatch',
+        `${source} digest ${stored.digest} != current ${this.workflowManifest.digest}`);
+    }
+    if (stored?.execution_policy_digest
+      && stored.execution_policy_digest !== this.workflowManifest.execution_policy_digest) {
+      this.fail(null, 'workflow_integrity_mismatch',
+        `${source} budget-policy digest ${stored.execution_policy_digest} != current `
+        + `${this.workflowManifest.execution_policy_digest} — turn_budget / budget_action / `
+        + 'skip markers changed mid-change; restore the workflow, or prepare an explicit '
+        + 'rerun / delete both state files to start fresh');
+    }
+  }
+
+  // This change's phase_attempts as mirrored into status.json by
+  // saveState, or null when there is no usable mirror. Restoring
+  // counters also verifies the mirror's budget policy, so deleting
+  // the global state file cannot launder a cap edit either.
+  mirrorCounters() {
+    if (!this.changeId || !this.changeStatusFile) return null;
+    const status = this.readChangeStatus();
+    if (!status || status.change_id !== this.changeId) return null;
+    const attempts = status.phase_attempts;
+    if (!attempts || typeof attempts !== 'object' || Array.isArray(attempts)) return null;
+    this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
+    return { ...attempts };
+  }
+
+  freshStateWithMirrorCounters() {
+    const mirror = this.mirrorCounters();
     return {
       workflow: this.workflow.name,
       change_id: this.changeId,
       started_at: new Date().toISOString(),
       completed_phases: [],
       last_completed_phase: null,
+      ...(mirror ? { phase_attempts: mirror } : {}),
     };
   }
 
@@ -1412,8 +1531,22 @@ export class WorkflowExecutor {
   writeJsonAtomic(file, value) {
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(value, null, 2));
+    // M22 slice 5 (#263): fsync the tmp file before rename and the
+    // directory after — write-then-rename alone survives a process
+    // kill but not a power loss, which could roll the counter file
+    // back to its previous contents (a one-entry budget refund).
+    const fd = openSync(tmp, 'w');
+    try {
+      writeSync(fd, JSON.stringify(value, null, 2));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, file);
+    try {
+      const dirFd = openSync(dirname(file), 'r');
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync is best-effort (not all platforms) */ }
   }
 
   saveState(state) {
@@ -1424,8 +1557,20 @@ export class WorkflowExecutor {
       let existingStatus = {};
       if (existsSync(this.changeStatusFile)) {
         try {
-          existingStatus = JSON.parse(readFileSync(this.changeStatusFile, 'utf8'));
+          const parsedStatus = JSON.parse(readFileSync(this.changeStatusFile, 'utf8'));
+          if (!parsedStatus || typeof parsedStatus !== 'object' || Array.isArray(parsedStatus)) {
+            throw new Error('status is not a JSON object');
+          }
+          existingStatus = parsedStatus;
         } catch {
+          // M22 slice 5 (#263): a corrupt status.json used to be
+          // silently overwritten with just the payload, destroying
+          // the mirror counters and ceremony fields with no trace.
+          // Preserve the bytes (same convention as corrupt state)
+          // before replacing it.
+          const preserved = `${this.changeStatusFile}.corrupt-${Date.now()}`;
+          try { copyFileSync(this.changeStatusFile, preserved); } catch { /* best-effort */ }
+          console.warn(`  ⚠ status.json was corrupt; preserved as ${preserved} before overwrite`);
           existingStatus = {};
         }
       }

@@ -723,3 +723,112 @@ describe('M22 slice 4 edge audit (#261)', () => {
     }
   });
 });
+
+describe('M22 slice 5 alias/reporting audit (#263)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap, action = 'fail_loud') => [{
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: cap, budget_action: action,
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+
+  test('raising a cap mid-change stops loud instead of bypassing fail-loud', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s5-capedit-'));
+    try {
+      const changeId = 'chg-m22s5-capedit';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+      // The structural manifest digest never covered turn_budget:
+      // cap 1 -> 99 (or fail_loud -> auto_advance) used to resume
+      // straight past the stop. The budget-policy digest catches it.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(99), registry).run(),
+        /workflow_integrity_mismatch/);
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(1, 'auto_advance'), registry).run(),
+        /workflow_integrity_mismatch/);
+      // Deleting status.json no longer skips the integrity check.
+      rmSync(resolve(projectRoot, 'specs', 'changes', changeId, 'status.json'));
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(99), registry).run(),
+        /workflow_integrity_mismatch/);
+      // Unchanged workflow still resumes against the cap as before.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('deleting workflow-state.json or switching changes restores mirror counters', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s5-mirror-'));
+    try {
+      seedChange(projectRoot, 'chg-a');
+      seedChange(projectRoot, 'chg-b');
+      const registry = failRegistry(projectRoot);
+      const phases = execPhases(1);
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-a', phases, registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-a', phases, registry).run(), /phase_budget_exceeded/);
+      // Symmetric half of slice 4: deleting the global state file
+      // alone must not reset counters the status mirror still holds.
+      rmSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'));
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-a', phases, registry).run(), /phase_budget_exceeded/);
+      // Switching A -> B -> A must not reset A either.
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-b', phases, registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, 'chg-a', phases, registry).run(), /phase_budget_exceeded/);
+      // Explicit override still resets on the record.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, 'chg-a', phases, registry, { budget_override: 'execute' }).run(),
+        /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('python atom exit code is authoritative; log lines do not drop turns', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s5-py-'));
+    try {
+      seedChange(projectRoot, 'chg-py1');
+      seedChange(projectRoot, 'chg-py2');
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'import json, sys\nprint(json.dumps({"ok": True, "turns": 99}))\nsys.exit(1)\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      // Non-zero exit + {"ok":true} used to complete the phase.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, 'chg-py1', execPhases(6), registry).run(),
+        /atom_failed/);
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'import json\nprint("[INFO] working")\nprint(json.dumps({"ok": True, "turns": 99}))\n', 'utf8');
+      // Log line before the JSON report used to drop reported turns.
+      await assert.rejects(
+        () => makeExecutor(projectRoot, 'chg-py2', execPhases(6), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('change ids with path separators are rejected', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s5-trav-'));
+    try {
+      const registry = failRegistry(projectRoot);
+      for (const bad of ['../escape', '..', '.', 'a/b', 'a\\b']) {
+        assert.throws(
+          () => makeExecutor(projectRoot, bad, execPhases(1), registry),
+          /invalid change_id/, `change_id ${JSON.stringify(bad)} rejected`);
+      }
+      assert.equal(existsSync(resolve(projectRoot, 'specs', 'escape')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
