@@ -79,6 +79,14 @@ export function load(workflowPath, { skipRuntimeChecks = false } = {}) {
   // reject at load instead of miscounting entries.
   const seenPhaseIds = new Set();
   for (const phase of workflow.phases) {
+    // M22 slice 8 (#269): phase ids become path segments
+    // (pending-gates/<phase>.json) — reject separators at load,
+    // symmetric with the slice-5 change_id rule.
+    if (typeof phase.id !== 'string' || phase.id.trim() === ''
+      || phase.id === '.' || phase.id === '..'
+      || /[/\\\0]/.test(phase.id)) {
+      errors.push(`Invalid phase id ${JSON.stringify(phase.id)}: must be a single path segment`);
+    }
     if (seenPhaseIds.has(phase.id)) {
       errors.push(`Duplicate phase id "${phase.id}"`);
     }

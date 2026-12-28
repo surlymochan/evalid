@@ -1000,3 +1000,205 @@ describe('M22 slice 7 counter/reporting audit (#267)', () => {
     }
   });
 });
+
+describe('M22 slice 8 audit (#269)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap) => [{
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+
+  test('mirror without change_id still merges counters (path-attributed)', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s8-mirror-'));
+    try {
+      const changeId = 'chg-m22s8-mirror';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /atom_failed/);
+      // Deleting the mirror's change_id plus lowering the state
+      // counter used to refund the capped entry.
+      const stateFile = resolve(projectRoot, '.as-xflow', 'workflow-state.json');
+      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      state.phase_attempts.execute = 0;
+      writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+      const statusFile = resolve(projectRoot, 'specs', 'changes', changeId, 'status.json');
+      const status = JSON.parse(readFileSync(statusFile, 'utf8'));
+      delete status.change_id;
+      writeFileSync(statusFile, JSON.stringify(status, null, 2), 'utf8');
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('budget override array entries comma-split and trim like the string form', () => {
+    assert.equal(budgetOverrideApplies({ budget_override: ['execute,verify'] }, 'execute'), true);
+    assert.equal(budgetOverrideApplies({ budget_override: ['execute,verify', 'plan'] }, 'verify'), true);
+    assert.equal(budgetOverrideApplies({ budget_override: [' execute '] }, 'execute'), true);
+    assert.equal(budgetOverrideApplies({ budget_override: 'true,verify' }, 'execute'), true);
+    assert.equal(budgetOverrideApplies({ budget_override: ['plan'] }, 'execute'), false);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: ['execute,verify'] }, ['execute', 'verify']), []);
+  });
+
+  test('phase ids with path separators are rejected', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s8-phaseid-'));
+    try {
+      const changeId = 'chg-m22s8-phaseid';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      assert.throws(
+        () => makeExecutor(projectRoot, changeId,
+          [{ id: '../../escape', label: 'x', required: true, atoms: [], gate: { type: 'human' } }], registry),
+        /invalid phase id/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('python atom trailing JSON log line does not shadow reported turns', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s8-py-'));
+    try {
+      const changeId = 'chg-m22s8-py';
+      seedChange(projectRoot, changeId);
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'print(\'{"ok": true, "turns": 99}\')\nprint(\'{"ok": true}\')\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(6), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('python atom pretty JSON before a long log tail keeps reported turns', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s8-py2-'));
+    try {
+      const changeId = 'chg-m22s8-py2';
+      seedChange(projectRoot, changeId);
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'import json\nprint(json.dumps({"ok": True, "turns": 99}, indent=2))\n'
+        + 'for i in range(600): print(f"log {i}")\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(6), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  // J1 dedupe vs drift git status cannot see.
+  function git(cwd, args) {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r;
+  }
+  function setupCell(beforeCommit) {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s8-j1-'));
+    const marker = join(projectRoot, '..', `m22s8-marker-${Date.now()}-${Math.random()}.txt`);
+    const changeId = 'chg-m22s8-j1';
+    git(projectRoot, ['init', '-q']);
+    git(projectRoot, ['config', 'user.email', 'test@example.com']);
+    git(projectRoot, ['config', 'user.name', 'Test']);
+    writeFileSync(resolve(projectRoot, 'a.txt'), 'base\n', 'utf8');
+    if (beforeCommit) beforeCommit(projectRoot);
+    git(projectRoot, ['add', '-A']);
+    git(projectRoot, ['commit', '-qm', 'base']);
+    writeFileSync(resolve(projectRoot, 'a.txt'), 'changed\n', 'utf8');
+    const changeRoot = resolve(projectRoot, 'specs', 'changes', changeId);
+    mkdirSync(changeRoot, { recursive: true });
+    const command = `node -e "require('fs').appendFileSync('${marker}','x')"`;
+    writeFileSync(resolve(changeRoot, 'plan.md'),
+      `# Plan\n\n## Verification Commands\n\n\`\`\`bash\n${command}\n\`\`\`\n`, 'utf8');
+    return { projectRoot, marker, changeId, changeRoot, command };
+  }
+  function sealAndRunJ1(cell, mutate) {
+    const seal = spawnSync('python3', ['xflow/atoms/i6a_tdd_run.py',
+      '--project-root', cell.projectRoot, '--change-id', cell.changeId,
+      '--phase', 'green', '--test-command', cell.command, '--expect', 'pass'],
+    { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(seal.status, 0, seal.stderr || seal.stdout);
+    if (mutate) mutate(cell);
+    const r = spawnSync('python3', ['xflow/atoms/j1_tests_run.py',
+      '--project-root', cell.projectRoot, '--change-id', cell.changeId],
+    { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    return JSON.parse(readFileSync(resolve(cell.changeRoot, 'verify_proof.json'), 'utf8'));
+  }
+  const markerRuns = (cell) => (existsSync(cell.marker) ? readFileSync(cell.marker, 'utf8').length : 0);
+  function j1Case(beforeCommit, mutate, expectDeduped) {
+    const cell = setupCell(beforeCommit);
+    try {
+      const proof = sealAndRunJ1(cell, mutate);
+      assert.equal(proof.results[0].deduplicated === true, expectDeduped);
+      assert.equal(markerRuns(cell), expectDeduped ? 1 : 2);
+    } finally {
+      rmSync(cell.projectRoot, { recursive: true, force: true });
+      rmSync(cell.marker, { force: true });
+    }
+  }
+
+  test('J1: gitignored file created or edited after the seal re-runs', () => {
+    j1Case(
+      (root) => writeFileSync(resolve(root, '.gitignore'), 'ignored.txt\n', 'utf8'),
+      (cell) => writeFileSync(resolve(cell.projectRoot, 'ignored.txt'), 'new\n', 'utf8'),
+      false);
+    j1Case(
+      (root) => {
+        writeFileSync(resolve(root, '.gitignore'), 'ignored.txt\n', 'utf8');
+        writeFileSync(resolve(root, 'ignored.txt'), 'v1\n', 'utf8');
+      },
+      (cell) => writeFileSync(resolve(cell.projectRoot, 'ignored.txt'), 'v2 changed\n', 'utf8'),
+      false);
+    // Unchanged ignored file: dedupe still fires.
+    j1Case(
+      (root) => {
+        writeFileSync(resolve(root, '.gitignore'), 'ignored.txt\n', 'utf8');
+        writeFileSync(resolve(root, 'ignored.txt'), 'v1\n', 'utf8');
+      },
+      null,
+      true);
+  });
+
+  test('J1: info/exclude-hidden and assume-unchanged drift re-runs', () => {
+    j1Case(null, (cell) => {
+      writeFileSync(resolve(cell.projectRoot, '.git', 'info', 'exclude'), 'hidden.txt\n', 'utf8');
+      writeFileSync(resolve(cell.projectRoot, 'hidden.txt'), 'surprise\n', 'utf8');
+    }, false);
+    j1Case(
+      (root) => writeFileSync(resolve(root, 'b.txt'), 'b base\n', 'utf8'),
+      (cell) => {
+        git(cell.projectRoot, ['update-index', '--assume-unchanged', 'b.txt']);
+        writeFileSync(resolve(cell.projectRoot, 'b.txt'), 'b edited\n', 'utf8');
+      },
+      false);
+    j1Case(
+      (root) => writeFileSync(resolve(root, 'b.txt'), 'b base\n', 'utf8'),
+      (cell) => {
+        git(cell.projectRoot, ['update-index', '--skip-worktree', 'b.txt']);
+        writeFileSync(resolve(cell.projectRoot, 'b.txt'), 'b edited\n', 'utf8');
+      },
+      false);
+  });
+
+  test('J1: non-ASCII sealed filename still dedupes on an identical tree', () => {
+    const cell = setupCell((root) => writeFileSync(resolve(root, 'café.txt'), 'base\n', 'utf8'));
+    try {
+      writeFileSync(resolve(cell.projectRoot, 'café.txt'), 'changed\n', 'utf8');
+      const proof = sealAndRunJ1(cell, null);
+      assert.equal(proof.results[0].deduplicated, true);
+      assert.equal(markerRuns(cell), 1);
+    } finally {
+      rmSync(cell.projectRoot, { recursive: true, force: true });
+      rmSync(cell.marker, { force: true });
+    }
+  });
+});

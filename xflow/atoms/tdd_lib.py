@@ -383,6 +383,45 @@ def changed_since(project_root: Path, ref: str) -> set[str]:
     return paths
 
 
+IGNORED_ANCHOR_CAP = 5000
+
+
+def ignored_file_anchors(project_root: Path) -> dict | None:
+    """Stat anchors of gitignored files, or None when unknowable/overflow.
+
+    M22 slice 8 (#269): J1 dedupe compared the tree via `git status`,
+    which cannot see ignored files at all — a gitignored config created
+    or edited after the green seal (or a new file hidden through
+    .git/info/exclude) deduped past a drifted tree. The seal now
+    records ignored-file anchors (binding-covered via snapshot_scope)
+    and J1 requires the same set with the same anchors. Executor
+    bookkeeping (.as-xflow/, specs/changes/) and dependency/cache
+    dirs (SKIP_DIR_NAMES) are excluded: they change on every run and
+    are not tree the test command attests. Returns None when git
+    cannot list them or there are too many to record — the caller
+    treats None as "dedupe cannot prove the tree", never as empty.
+    """
+    result = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        cwd=project_root,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    anchors: dict[str, list | None] = {}
+    for rel in result.stdout.decode("utf-8", errors="replace").split("\0"):
+        if not rel:
+            continue
+        if rel.startswith(".as-xflow/") or rel.startswith("specs/changes/"):
+            continue
+        if any(part in SKIP_DIR_NAMES for part in rel.split("/")):
+            continue
+        if len(anchors) >= IGNORED_ANCHOR_CAP:
+            return None
+        anchors[rel] = stat_anchor(project_root / rel)
+    return anchors
+
+
 def snapshot_scope(project_root: Path, change_id: str, command: str | None) -> dict | None:
     """Files the proof actually depends on (issue #5 P1-4).
 
@@ -455,7 +494,8 @@ def write_snapshot(project_root: Path, change_id: str, phase: str, attempt: int,
         copy_anchor = stat_anchor(target)
         if copy_anchor is not None:
             copy_stats[rel] = copy_anchor
-    scope = {**scope, "files": sorted(hashes), "file_stats": file_stats, "copy_stats": copy_stats}
+    scope = {**scope, "files": sorted(hashes), "file_stats": file_stats, "copy_stats": copy_stats,
+             "ignored": ignored_file_anchors(project_root)}
     return hashes, scope
 
 
