@@ -269,12 +269,13 @@ def assertion_delta(project_root: Path, diff_ref: str, test_files: list, deleted
 
 
 def stat_anchor(path: Path):
-    """[size, mtime_ns, inode] for a file, or None when it cannot be stat'ed.
+    """[size, mtime_ns, inode, mode, is_symlink] for a file, or None.
 
     Same anchor the TDD seal records in the green proof's snapshot scope
-    (issue #5, P1-3): a matching anchor means the sealed bytes are still
-    there without re-reading them. Kept local — this atom stays
-    self-contained and does not import tdd_lib.
+    (issue #5, P1-3; mode/symlink added M22 slice 9 #271): a matching
+    anchor means the sealed bytes are still there without re-reading
+    them. Kept local — this atom stays self-contained and does not
+    import tdd_lib.
     """
     try:
         st = path.stat()
@@ -282,7 +283,8 @@ def stat_anchor(path: Path):
         return None
     if not path.is_file():
         return None
-    return [st.st_size, st.st_mtime_ns, st.st_ino]
+    return [st.st_size, st.st_mtime_ns, st.st_ino,
+            st.st_mode & 0o7777, 1 if path.is_symlink() else 0]
 
 
 def seal_partition(project_root: Path, change_dir: Path, files: list):
@@ -320,6 +322,14 @@ def seal_partition(project_root: Path, change_dir: Path, files: list):
             if current is not None and list(current) == list(anchor):
                 stat_checked += 1
                 sealed.append(relative)
+                continue
+            # M22 slice 9 (#271): mode/symlink drift is drift even
+            # when the bytes still hash the same.
+            if (current is not None and len(anchor) >= 4 and len(current) >= 4
+                    and (anchor[3] != current[3]
+                         or (len(anchor) >= 5 and len(current) >= 5
+                             and anchor[4] != current[4]))):
+                drifted.append(relative)
                 continue
         digest = None
         if full.is_file():

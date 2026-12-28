@@ -6724,8 +6724,23 @@ function parseCliArgs(args) {
   return parsed;
 }
 
-function setNestedValue(target, rawKey, value) {
+// M22 slice 9 (#271): nested CLI keys must not walk the prototype
+// chain — `--__proto__.budget_override=true` polluted
+// Object.prototype and silently overrode every phase budget cap
+// (same root reached lite / remote_available / any input field).
+const FORBIDDEN_CLI_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+function cliKeySegments(rawKey) {
   const segments = rawKey.split('.').map((segment) => segment.replace(/-/g, '_'));
+  if (segments.some((segment) => FORBIDDEN_CLI_SEGMENTS.has(segment))) {
+    console.warn(`  ⚠ ignoring CLI flag with forbidden key segment: --${rawKey}`);
+    return null;
+  }
+  return segments;
+}
+
+function setNestedValue(target, rawKey, value) {
+  const segments = cliKeySegments(rawKey);
+  if (!segments) return;
   let cursor = target;
   for (let i = 0; i < segments.length - 1; i += 1) {
     const seg = segments[i];
@@ -6738,7 +6753,8 @@ function setNestedValue(target, rawKey, value) {
 }
 
 function appendNestedValue(target, rawKey, value) {
-  const segments = rawKey.split('.').map((segment) => segment.replace(/-/g, '_'));
+  const segments = cliKeySegments(rawKey);
+  if (!segments) return;
   let cursor = target;
   for (let i = 0; i < segments.length - 1; i += 1) {
     const seg = segments[i];
@@ -6764,10 +6780,23 @@ function buildWorkflowInput(parsedArgs) {
     : {};
 
   if (parsedArgs.input_json) {
+    // M22 slice 9 (#271): Object.assign with a "__proto__" key sets
+    // the input's prototype instead of a field — strip forbidden
+    // keys so input_json cannot smuggle inherited budget_override.
+    const assignInputJson = (source) => {
+      if (!source || typeof source !== 'object') return;
+      for (const [key, value] of Object.entries(source)) {
+        if (FORBIDDEN_CLI_SEGMENTS.has(key)) {
+          console.warn(`  ⚠ ignoring forbidden input_json key: ${key}`);
+          continue;
+        }
+        input[key] = value;
+      }
+    };
     if (typeof parsedArgs.input_json === 'object') {
-      Object.assign(input, parsedArgs.input_json);
+      assignInputJson(parsedArgs.input_json);
     } else if (typeof parsedArgs.input_json === 'string') {
-      Object.assign(input, JSON.parse(parsedArgs.input_json));
+      assignInputJson(JSON.parse(parsedArgs.input_json));
     }
   }
 

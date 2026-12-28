@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -1200,5 +1200,256 @@ describe('M22 slice 8 audit (#269)', () => {
       rmSync(cell.projectRoot, { recursive: true, force: true });
       rmSync(cell.marker, { force: true });
     }
+  });
+});
+
+describe('M22 slice 9 audit (#271)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap) => [{
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+
+  test('non-finite persisted counter does not refund the cap', async () => {
+    // Mirror-only: counter 1e400 (valid JSON, parses to Infinity),
+    // state file deleted. Sanitizing Infinity to 0 refunded entry.
+    const rootA = mkdtempSync(join(tmpdir(), 'evalid-m22s9-inf-mirror-'));
+    try {
+      const changeId = 'chg-m22s9-inf-mirror';
+      seedChange(rootA, changeId);
+      writeFileSync(resolve(rootA, 'specs', 'changes', changeId, 'status.json'),
+        `{"change_id":"${changeId}","status":"active","phase_attempts":{"execute":1e400}}`, 'utf8');
+      await assert.rejects(
+        () => makeExecutor(rootA, changeId, execPhases(1), failRegistry(rootA)).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootA, { recursive: true, force: true });
+    }
+    // State-only: status.json deleted, state counter 1e400.
+    const rootB = mkdtempSync(join(tmpdir(), 'evalid-m22s9-inf-state-'));
+    try {
+      const changeId = 'chg-m22s9-inf-state';
+      seedChange(rootB, changeId);
+      rmSync(resolve(rootB, 'specs', 'changes', changeId, 'status.json'));
+      mkdirSync(resolve(rootB, '.as-xflow'), { recursive: true });
+      writeFileSync(resolve(rootB, '.as-xflow', 'workflow-state.json'),
+        `{"change_id":"${changeId}","phase_attempts":{"execute":1e400}}`, 'utf8');
+      await assert.rejects(
+        () => makeExecutor(rootB, changeId, execPhases(1), failRegistry(rootB)).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootB, { recursive: true, force: true });
+    }
+  });
+
+  test('reported turns: non-finite, sign/exponent strings, wrappers, arrays', async () => {
+    assert.ok(extractTokenUsage({ turns: Infinity }).turns > 1);
+    assert.ok(extractTokenUsage(JSON.parse('{"turns":1e400}')).turns > 1);
+    assert.equal(extractTokenUsage({ turns: '+99' }).turns, 99);
+    assert.equal(extractTokenUsage({ turns: '1e2' }).turns, 100);
+    assert.equal(extractTokenUsage({ data: { turns: 99 } }).turns, 99);
+    assert.equal(extractTokenUsage({ result: { turns: 99 } }).turns, 99);
+    assert.equal(extractTokenUsage({ usage: [{ turns: 99 }] }).turns, 99);
+    assert.equal(extractTokenUsage([{ turns: 99 }]).turns, 99);
+    // Python atom array-form stdout report.
+    const rootPy = mkdtempSync(join(tmpdir(), 'evalid-m22s9-pyarray-'));
+    try {
+      const changeId = 'chg-m22s9-pyarray';
+      seedChange(rootPy, changeId);
+      writeFileSync(resolve(rootPy, 'pyatom.py'),
+        'import json\nprint(json.dumps([{"ok": True, "turns": 99}]))\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(rootPy, 'pyatom.py') } } };
+      await assert.rejects(
+        () => makeExecutor(rootPy, changeId, execPhases(2), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootPy, { recursive: true, force: true });
+    }
+    // JS atom array-form return value.
+    const rootJs = mkdtempSync(join(tmpdir(), 'evalid-m22s9-jsarray-'));
+    try {
+      const changeId = 'chg-m22s9-jsarray';
+      seedChange(rootJs, changeId);
+      const registry = mockRegistry(rootJs, 'I6a.tdd.run',
+        `export default async function run() { return [{ ok: true, turns: 99 }]; }`);
+      await assert.rejects(
+        () => makeExecutor(rootJs, changeId, execPhases(2), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootJs, { recursive: true, force: true });
+    }
+  });
+
+  test('malformed budget_override forms warn instead of silently no-oping', () => {
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: false }, ['execute']), ['(boolean form)']);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: 1 }, ['execute']), ['(number form)']);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: { execute: true } }, ['execute']), ['(object form)']);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: ['execute', false] }, ['execute']), ['(boolean form)']);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: true }, ['execute']), []);
+    assert.deepEqual(budgetOverrideUnknownPhases({}, ['execute']), []);
+  });
+
+  test('mirror with case-only change_id difference still merges counters', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s9-case-'));
+    try {
+      const changeId = 'chg-m22s9-case';
+      seedChange(projectRoot, changeId);
+      // How a case-insensitive filesystem presents the same change
+      // dir: mirror inside carries a case-only-different change_id.
+      writeFileSync(resolve(projectRoot, 'specs', 'changes', changeId, 'status.json'),
+        JSON.stringify({ change_id: 'CHG-M22S9-CASE', status: 'active', phase_attempts: { execute: 1 } }),
+        'utf8');
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(1), failRegistry(projectRoot)).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI prototype-pollution flag does not override the budget', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s9-cli-'));
+    try {
+      const changeId = 'chg-m22s9-cli';
+      seedChange(projectRoot, changeId);
+      const workflowPath = resolve(projectRoot, 'wf.yaml');
+      writeFileSync(workflowPath, `name: m22s9-cli
+version: 1
+track: lite
+requires:
+  gh: false
+phases:
+  - id: execute
+    label: "Execute"
+    catalog_ref: 22
+    required: true
+    turn_budget: 1
+    budget_action: fail_loud
+    atoms:
+      - id: B3.status.transition
+        with:
+          to_stage: "execute"
+    gate:
+      type: human
+`, 'utf8');
+      const runCli = (extra) => spawnSync('node',
+        ['bin/evalid.js', 'workflow', 'run', workflowPath,
+          '--project-root', projectRoot, '--change-id', changeId, ...extra],
+        { cwd: REPO_ROOT, encoding: 'utf8' });
+      runCli([]); // entry 1: human gate
+      const second = runCli([]);
+      assert.match(`${second.stdout}\n${second.stderr}`, /phase_budget_exceeded/);
+      const polluted = runCli(['--__proto__.budget_override=true']);
+      assert.match(`${polluted.stdout}\n${polluted.stderr}`, /phase_budget_exceeded/,
+        '__proto__ flag must not reset the counter');
+      assert.match(`${polluted.stdout}\n${polluted.stderr}`, /forbidden key segment/);
+      const pollutedJson = runCli(['--input-json={"__proto__":{"budget_override":true}}']);
+      assert.match(`${pollutedJson.stdout}\n${pollutedJson.stderr}`, /phase_budget_exceeded/,
+        'input_json __proto__ must not smuggle an inherited override');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  // J1 dedupe vs deleted/mode/empty-dir drift.
+  function git(cwd, args) {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r;
+  }
+  function setupCell(beforeCommit, afterCommit) {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s9-j1-'));
+    const marker = join(projectRoot, '..', `m22s9-marker-${Date.now()}-${Math.random()}.txt`);
+    const changeId = 'chg-m22s9-j1';
+    git(projectRoot, ['init', '-q']);
+    git(projectRoot, ['config', 'user.email', 'test@example.com']);
+    git(projectRoot, ['config', 'user.name', 'Test']);
+    writeFileSync(resolve(projectRoot, 'a.txt'), 'base\n', 'utf8');
+    if (beforeCommit) beforeCommit(projectRoot);
+    git(projectRoot, ['add', '-A']);
+    git(projectRoot, ['commit', '-qm', 'base']);
+    writeFileSync(resolve(projectRoot, 'a.txt'), 'changed\n', 'utf8');
+    if (afterCommit) afterCommit(projectRoot);
+    const changeRoot = resolve(projectRoot, 'specs', 'changes', changeId);
+    mkdirSync(changeRoot, { recursive: true });
+    const command = `node -e "require('fs').appendFileSync('${marker}','x')"`;
+    writeFileSync(resolve(changeRoot, 'plan.md'),
+      `# Plan\n\n## Verification Commands\n\n\`\`\`bash\n${command}\n\`\`\`\n`, 'utf8');
+    return { projectRoot, marker, changeId, changeRoot, command };
+  }
+  function sealAndRunJ1(cell, mutate) {
+    const seal = spawnSync('python3', ['xflow/atoms/i6a_tdd_run.py',
+      '--project-root', cell.projectRoot, '--change-id', cell.changeId,
+      '--phase', 'green', '--test-command', cell.command, '--expect', 'pass'],
+    { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(seal.status, 0, seal.stderr || seal.stdout);
+    if (mutate) mutate(cell);
+    const r = spawnSync('python3', ['xflow/atoms/j1_tests_run.py',
+      '--project-root', cell.projectRoot, '--change-id', cell.changeId],
+    { cwd: REPO_ROOT, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    return JSON.parse(readFileSync(resolve(cell.changeRoot, 'verify_proof.json'), 'utf8'));
+  }
+  const markerRuns = (cell) => (existsSync(cell.marker) ? readFileSync(cell.marker, 'utf8').length : 0);
+  function j1Case(beforeCommit, afterCommit, mutate, expectDeduped) {
+    const cell = setupCell(beforeCommit, afterCommit);
+    try {
+      const proof = sealAndRunJ1(cell, mutate);
+      assert.equal(proof.results[0].deduplicated === true, expectDeduped);
+      assert.equal(markerRuns(cell), expectDeduped ? 1 : 2);
+    } finally {
+      rmSync(cell.projectRoot, { recursive: true, force: true });
+      rmSync(cell.marker, { force: true });
+    }
+  }
+
+  test('J1: deleted-at-seal file restored to HEAD content re-runs', () => {
+    j1Case(
+      (root) => writeFileSync(resolve(root, 'gone.txt'), 'gone\n', 'utf8'),
+      (root) => rmSync(resolve(root, 'gone.txt')),
+      (cell) => writeFileSync(resolve(cell.projectRoot, 'gone.txt'), 'gone\n', 'utf8'),
+      false);
+    // Still absent: dedupe fires.
+    j1Case(
+      (root) => writeFileSync(resolve(root, 'gone.txt'), 'gone\n', 'utf8'),
+      (root) => rmSync(resolve(root, 'gone.txt')),
+      null,
+      true);
+  });
+
+  test('J1: sealed file mode drift re-runs', () => {
+    const before = (root) => {
+      writeFileSync(resolve(root, 'run.sh'), '#!/bin/sh\necho hi\n', 'utf8');
+      chmodSync(resolve(root, 'run.sh'), 0o755);
+    };
+    const after = (root) => {
+      writeFileSync(resolve(root, 'run.sh'), '#!/bin/sh\necho changed\n', 'utf8');
+      chmodSync(resolve(root, 'run.sh'), 0o755);
+    };
+    j1Case(before, after,
+      (cell) => chmodSync(resolve(cell.projectRoot, 'run.sh'), 0o644),
+      false);
+    j1Case(before, after, null, true);
+  });
+
+  test('J1: empty directory created or removed after the seal re-runs', () => {
+    j1Case(null, null,
+      (cell) => mkdirSync(resolve(cell.projectRoot, 'new-empty'), { recursive: true }),
+      false);
+    j1Case(null,
+      (root) => mkdirSync(resolve(root, 'was-empty'), { recursive: true }),
+      (cell) => rmSync(resolve(cell.projectRoot, 'was-empty'), { recursive: true }),
+      false);
+    j1Case(null,
+      (root) => mkdirSync(resolve(root, 'was-empty'), { recursive: true }),
+      null,
+      true);
   });
 });

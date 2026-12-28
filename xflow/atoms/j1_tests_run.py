@@ -32,6 +32,10 @@ snapshot_scope at seal time), files hidden via .git/info/exclude, and
 tracked files under --assume-unchanged / --skip-worktree. Status is
 parsed with -z so non-ASCII sealed names dedupe instead of always
 re-running.
+
+M22 slice 9 (#271): deleted-at-seal files restored to HEAD content,
+sealed-file mode/symlink drift, and empty-directory drift also void
+dedupe.
 """
 import sys, os, json, argparse, subprocess, re
 from datetime import datetime, timezone
@@ -178,6 +182,25 @@ def green_proof_covers(project_root, change_id, command, proof):
             for entry in ls.stdout.decode('utf-8', errors='replace').split('\0'):
                 if len(entry) >= 2 and (entry[0].islower() or entry[0] == 'S'):
                     return False
+            # M22 slice 9 (#271): a file deleted at seal time and
+            # restored to its HEAD content afterwards leaves git
+            # status clean and is not in file_hashes — the recorded
+            # scope.deleted set was never checked, so dedupe
+            # attested a tree without the file while it sat back
+            # on disk. Deleted-at-seal paths must still be absent.
+            for rel in scope.get('deleted') or []:
+                if (root / rel).exists() or (root / rel).is_symlink():
+                    return False
+            # M22 slice 9 (#271): empty directories are invisible
+            # to git status and ignored-file anchors alike; the
+            # seal records the set, dedupe requires the same set.
+            # A scoped proof without the record (sealed before
+            # slice 9) cannot prove it — run for real once.
+            sealed_empty = scope.get('empty_dirs', 'missing')
+            if sealed_empty == 'missing' or sealed_empty is None:
+                return False
+            if tdd_lib.empty_dir_paths(root) != sealed_empty:
+                return False
         # A file created/changed after the seal is not in file_hashes;
         # any dirty or untracked path outside the change dir that the
         # seal does not cover means the tree moved — run for real.
@@ -199,6 +222,11 @@ def green_proof_covers(project_root, change_id, command, proof):
                 if 'R' in code or 'C' in code:
                     index += 1  # rename/copy source path follows
                 if not path or path.startswith(change_prefix):
+                    continue
+                # M22 slice 9 (#271): a sealed deletion is part of
+                # the attested tree — status still lists it, but the
+                # scope.deleted absence check above is its guard.
+                if isinstance(scope, dict) and path in (scope.get('deleted') or []):
                     continue
                 if path not in proof['file_hashes']:
                     return False
