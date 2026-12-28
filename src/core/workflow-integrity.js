@@ -144,11 +144,51 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     };
   });
 
+  // M22 slice 10 (#273): the v1 policy never covered the arguments
+  // atoms/gates run with, the registry agent config beyond the
+  // adapter name, parallel grouping, or whether condition.equals
+  // is present at all (absent vs null normalize identically in v1
+  // but skip differently in the executor). Editing a verify
+  // command in `with:` or swapping the agent model mid-change
+  // left every digest unchanged. The v2 policy covers them; it
+  // gets its own digest with the slice-5 migration semantics —
+  // a stored stamp without v2 is accepted once and re-stamped,
+  // a present-but-different v2 stops loud. Folding these into
+  // the v1 digest would brick every in-flight change on upgrade.
+  const executionPolicyV2 = {
+    version: 2,
+    parallel: workflow.parallel ?? null,
+    phases: phases.map((phase) => ({
+      id: phase.id,
+      condition: phase?.condition
+        ? {
+          input_field: phase.condition.input_field || null,
+          has_equals: Object.hasOwn(phase.condition, 'equals'),
+          equals: phase.condition.equals ?? null,
+        }
+        : null,
+      gate_with: phase?.gate?.with ?? null,
+      atoms: (phase?.atoms || []).map((atomRef) => ({
+        id: atomRef.id,
+        with: atomRef.with ?? null,
+        parallel_group: atomRef.parallel_group ?? null,
+        parallel_weight: atomRef.parallel_weight ?? null,
+        agent_config: registry.atoms?.[atomRef.id]?.agent_config ?? null,
+        registry_parallel_weight: registry.atoms?.[atomRef.id]?.parallel_weight ?? null,
+      })),
+      gate_agent_config: phase?.gate?.atom
+        ? (registry.atoms?.[phase.gate.atom]?.agent_config ?? null)
+        : null,
+    })),
+  };
+
   return {
     ...body,
     workflow_path: workflowPath ? resolve(workflowPath) : null,
     digest: hashPayload(body),
     execution_policy: executionPolicy,
     execution_policy_digest: hashPayload(executionPolicy),
+    execution_policy_v2: executionPolicyV2,
+    execution_policy_v2_digest: hashPayload(executionPolicyV2),
   };
 }

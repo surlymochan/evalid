@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isValidIdSegment } from './id-segment.js';
 
 function nowIso() {
   return new Date().toISOString();
@@ -38,8 +39,7 @@ export function ackPendingGate(projectRoot = process.cwd(), phase, options = {})
   // M22 slice 8 (#269): the phase argument becomes a path segment —
   // a separator form (`../workflow-state`) acked (rewrote) files
   // outside pending-gates/ instead of a pending gate.
-  if (typeof phase !== 'string' || phase.trim() === ''
-    || phase === '.' || phase === '..' || /[/\\\0]/.test(phase)) {
+  if (!isValidIdSegment(phase)) {
     throw new Error(`Invalid phase ${JSON.stringify(phase)}: must be a single path segment`);
   }
   const gateFile = resolve(resolvePendingGatesDir(projectRoot), `${phase}.json`);

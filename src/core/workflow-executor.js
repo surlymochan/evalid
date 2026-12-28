@@ -91,6 +91,13 @@
  * change_id differences; CLI nested keys reject prototype-pollution
  * segments; J1 dedupe also voids on deleted-at-seal files restored,
  * sealed-file mode/symlink drift, and empty-directory drift.
+ * M22 slice 10 (#273): reported turns also read num_turns-style
+ * aliases, nested wrappers/arrays, BigInt and JSON-string reports;
+ * mirror attribution and --budget-override matching fold Unicode
+ * normalization (NFC/NFD); phase ids unique under case/normalization
+ * folding; Windows-alias id forms rejected; a v2 execution-policy
+ * digest covers atom/gate `with` args and agent config; J1 dedupe
+ * re-hashes sealed/ignored files instead of trusting stat anchors.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -102,6 +109,7 @@ import { appendExecutionLog, appendExecutionLogSync } from './execution-log.js';
 import { addTokenUsage, buildPhaseCostReport, emptyTokenUsage, extractTokenUsage, phaseCostLedgerRows } from './phase-cost.js';
 import { createConcurrencyPolicy } from './concurrency-policy.js';
 import { buildWorkflowManifest } from './workflow-integrity.js';
+import { isValidIdSegment, foldIdSegment } from './id-segment.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -149,10 +157,15 @@ export function budgetOverrideApplies(input, phaseId) {
   for (const entry of entries) {
     if (entry === true) return true;
     if (typeof entry === 'string') {
-      parts.push(...entry.split(',').map((part) => part.trim()));
+      // M22 slice 10 (#273): fold Unicode normalization — an NFD
+      // spelling of an NFC phase id looks identical in the warning
+      // yet never matched, looping the driver against the stop.
+      // Case still must match (the unknown-phase warning names it).
+      parts.push(...entry.split(',').map((part) => part.trim().normalize('NFC')));
     }
   }
-  return parts.includes('true') || parts.includes(phaseId);
+  return parts.includes('true')
+    || (typeof phaseId === 'string' && parts.includes(phaseId.normalize('NFC')));
 }
 
 // M22 slice 4 (#261): phase names in --budget-override that match no
@@ -173,7 +186,8 @@ export function setPhaseAttempt(attempts, phaseId, value) {
 export function budgetOverrideUnknownPhases(input, phaseIds) {
   const override = input?.budget_override;
   if (override === undefined || override === null || override === true) return [];
-  const known = new Set(phaseIds || []);
+  const known = new Set((phaseIds || []).map(
+    (id) => (typeof id === 'string' ? id.normalize('NFC') : id)));
   // M22 slice 9 (#271): malformed forms (false, a number, an object,
   // non-string array entries) used to no-op silently with no warning
   // — the slice-4 driver-loop trap in its remaining forms. Surface
@@ -181,12 +195,12 @@ export function budgetOverrideUnknownPhases(input, phaseIds) {
   const malformed = (value) => `(${Array.isArray(value) ? 'array' : typeof value} form)`;
   let names = [];
   if (typeof override === 'string') {
-    names = override.split(',').map((part) => part.trim());
+    names = override.split(',').map((part) => part.trim().normalize('NFC'));
   } else if (Array.isArray(override)) {
     for (const entry of override) {
       if (entry === true) continue;
       if (typeof entry === 'string') {
-        names.push(...entry.split(',').map((part) => part.trim()));
+        names.push(...entry.split(',').map((part) => part.trim().normalize('NFC')));
       } else {
         names.push(malformed(entry));
       }
@@ -216,8 +230,12 @@ export function sanitizePhaseAttempt(value) {
 // it as another change's mirror reset the counters. Exact-different
 // ids still reject.
 export function sameChangeId(a, b) {
+  // M22 slice 10 (#273): normalization-insensitive filesystems
+  // present the same change dir with an NFD change_id inside;
+  // rejecting it as another change's mirror reset the counters,
+  // the normalization twin of the slice-9 case hole.
   return typeof a === 'string' && typeof b === 'string'
-    && (a === b || a.toLowerCase() === b.toLowerCase());
+    && foldIdSegment(a) === foldIdSegment(b);
 }
 
 // M22 slice 9 (#271): a JS/agent atom returning an array report
@@ -226,6 +244,20 @@ export function sameChangeId(a, b) {
 // the python stdout path. Normalize arrays explicitly: any
 // ok:false element fails, turns carry over for enforcement.
 export function normalizeAtomOutput(output) {
+  // M22 slice 10 (#273): a JS/agent atom returning its report as a
+  // JSON string ('{"ok":true,"turns":99}') wrapped as {value: ...}
+  // and its turns never reached the budget check. Parse one level
+  // of JSON object/array string; plain text stays a value.
+  if (typeof output === 'string') {
+    const trimmed = output.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
+      || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') return normalizeAtomOutput(parsed);
+      } catch { /* plain text value */ }
+    }
+  }
   if (Array.isArray(output)) {
     const turns = extractTokenUsage(output)?.turns || 0;
     return {
@@ -295,14 +327,11 @@ export class WorkflowExecutor {
     // specs/changes/ and aliased another change's mirror — reject
     // it loud instead of normalizing silently, so the driver sees
     // the id they actually passed is not the id on disk.
-    if (this.changeId != null
-      && (typeof this.changeId !== 'string'
-        || this.changeId.trim() === ''
-        || this.changeId === '.' || this.changeId === '..'
-        || /[/\\\0]/.test(this.changeId))) {
+    if (this.changeId != null && !isValidIdSegment(this.changeId)) {
       throw new Error(
         `invalid change_id ${JSON.stringify(this.changeId)}: `
-        + 'must be a single path segment (no "/", "\\", "." or "..")');
+        + 'must be a single path segment (no separators, trailing dot/space, '
+        + '":" or reserved device names)');
     }
     // M22 slice 6 (#265): duplicate phase ids share one budget
     // counter, one resume position and one human-gate file — two
@@ -315,17 +344,21 @@ export class WorkflowExecutor {
       // the symmetric hole to the slice-5 change_id rejection. A
       // separator id wrote the human-gate record outside
       // pending-gates/ instead of pausing where gate ack looks.
-      if (typeof phase.id !== 'string' || phase.id.trim() === ''
-        || phase.id === '.' || phase.id === '..'
-        || /[/\\\0]/.test(phase.id)) {
+      if (!isValidIdSegment(phase.id)) {
         throw new Error(
           `invalid phase id ${JSON.stringify(phase.id)}: `
-          + 'must be a single path segment (no "/", "\\", "." or "..")');
+          + 'must be a single path segment (no separators, trailing dot/space, '
+          + '":" or reserved device names)');
       }
-      if (seenPhaseIds.has(phase.id)) {
+      // M22 slice 10 (#273): uniqueness under case/normalization
+      // folding — `execute`/`Execute` (or NFC/NFD twins) share one
+      // pending-gates file on insensitive filesystems, so one
+      // phase's human-gate approval waved the other through.
+      const folded = foldIdSegment(phase.id);
+      if (seenPhaseIds.has(folded)) {
         throw new Error(`duplicate phase id ${JSON.stringify(phase.id)} in workflow "${workflow?.name || 'unknown'}"`);
       }
-      seenPhaseIds.add(phase.id);
+      seenPhaseIds.add(folded);
     }
     this.input = input;
     this.exitOnFailure = exitOnFailure;
@@ -1203,6 +1236,17 @@ export class WorkflowExecutor {
       // ok:false element fails the atom, fail-safe); turns merge
       // by max across every candidate below.
       const noteCandidate = (candidate) => {
+        // M22 slice 10 (#273): double-encoded JSON stdout
+        // ("{\"ok\":true,\"turns\":99}") parsed to a string and
+        // dropped its turns while the exit code waved it through.
+        if (typeof candidate === 'string') {
+          const trimmed = candidate.trim();
+          if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
+            || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+            try { return noteCandidate(JSON.parse(trimmed)); } catch { return null; }
+          }
+          return null;
+        }
         if (Array.isArray(candidate)) {
           let first = null;
           for (const entry of candidate) {
@@ -1225,7 +1269,7 @@ export class WorkflowExecutor {
       try {
         const whole = JSON.parse(stdout.trim());
         const noted = noteCandidate(whole);
-        if (noted) parsed = Array.isArray(whole) ? noted : whole;
+        if (noted) parsed = (whole && typeof whole === 'object' && !Array.isArray(whole)) ? whole : noted;
       } catch {
         const lines = stdout.trim().split('\n');
         // M22 slice 8 (#269): collect every JSON-object line in the
@@ -1641,7 +1685,8 @@ export class WorkflowExecutor {
         // behind.
         const stamp = parsed?.workflow_integrity;
         if (sameChange && !(parsed?.rerun && typeof parsed.rerun === 'object' && parsed.rerun.phase_id)
-          && (!stamp?.digest || !stamp?.execution_policy_digest)) {
+          && (!stamp?.digest || !stamp?.execution_policy_digest
+            || !stamp?.execution_policy_v2_digest)) {
           const status = this.readChangeStatus();
           // M22 slice 8 (#269): a mirror without change_id is still
           // this change's mirror — it lives under
@@ -1734,6 +1779,17 @@ export class WorkflowExecutor {
         + 'skip markers changed mid-change; restore the workflow, or prepare an explicit '
         + 'rerun / delete both state files to start fresh');
     }
+    // M22 slice 10 (#273): v2 policy (atom/gate with-args, agent
+    // config, condition-equals presence, parallel config). Absent
+    // is a pre-v2 stamp: accepted once, stamped on the next save.
+    if (stored?.execution_policy_v2_digest
+      && stored.execution_policy_v2_digest !== this.workflowManifest.execution_policy_v2_digest) {
+      this.fail(null, 'workflow_integrity_mismatch',
+        `${source} execution-policy v2 digest ${stored.execution_policy_v2_digest} != current `
+        + `${this.workflowManifest.execution_policy_v2_digest} — atom/gate arguments, agent `
+        + 'config or parallel policy changed mid-change; restore the workflow, or prepare '
+        + 'an explicit rerun / delete both state files to start fresh');
+    }
   }
 
   // This change's phase_attempts as mirrored into status.json by
@@ -1800,7 +1856,11 @@ export class WorkflowExecutor {
     // mirrors it into specs/changes/<id>/status.json, where its
     // ~200 lines blew the J6 CR loop budget in demo projects
     // (M22 slice 5, #263, first CI run).
-    payload.workflow_integrity = { ...this.workflowManifest, execution_policy: undefined };
+    payload.workflow_integrity = {
+      ...this.workflowManifest,
+      execution_policy: undefined,
+      execution_policy_v2: undefined,
+    };
     this.writeJsonAtomic(this.stateFile, payload);
     if (this.changeStatusFile) {
       let existingStatus = {};

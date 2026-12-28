@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -9,7 +9,10 @@ import {
   budgetOverrideApplies,
   budgetOverrideUnknownPhases,
   phaseBudgetAction,
+  sameChangeId,
 } from '../src/core/workflow-executor.js';
+import { buildWorkflowManifest } from '../src/core/workflow-integrity.js';
+import { ackPendingGate } from '../src/core/pending-gates.js';
 import { extractTokenUsage } from '../src/core/phase-cost.js';
 import { prepareWorkflowRerun } from '../src/core/workflow-rerun.js';
 import { loadWorkflowState, saveWorkflowState } from '../src/core/workflow-state.js';
@@ -1451,5 +1454,222 @@ phases:
       (root) => mkdirSync(resolve(root, 'was-empty'), { recursive: true }),
       null,
       true);
+  });
+});
+
+describe('M22 slice 10 audit (#273)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap) => [{
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+
+  test('reported turns: aliases, nested wrappers/arrays, BigInt, JSON-string reports', async () => {
+    assert.equal(extractTokenUsage({ num_turns: 99 }).turns, 99);
+    assert.equal(extractTokenUsage({ total_turns: 99 }).turns, 99);
+    assert.equal(extractTokenUsage({ turns_used: 99 }).turns, 99);
+    assert.equal(extractTokenUsage({ data: { usage: { turns: 99 } } }).turns, 99);
+    assert.equal(extractTokenUsage({ result: { usage: { num_turns: 99 } } }).turns, 99);
+    assert.equal(extractTokenUsage({ usage: [[{ turns: 99 }]] }).turns, 99);
+    assert.equal(extractTokenUsage({ turns: 99n }).turns, 99);
+    // JS atom returning a JSON string report.
+    const rootJs = mkdtempSync(join(tmpdir(), 'evalid-m22s10-jsstr-'));
+    try {
+      const changeId = 'chg-m22s10-jsstr';
+      seedChange(rootJs, changeId);
+      const registry = mockRegistry(rootJs, 'I6a.tdd.run',
+        `export default async function run() { return JSON.stringify({ ok: true, turns: 99 }); }`);
+      await assert.rejects(
+        () => makeExecutor(rootJs, changeId, execPhases(2), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootJs, { recursive: true, force: true });
+    }
+    // Python atom double-encoded JSON stdout.
+    const rootPy = mkdtempSync(join(tmpdir(), 'evalid-m22s10-pystr-'));
+    try {
+      const changeId = 'chg-m22s10-pystr';
+      seedChange(rootPy, changeId);
+      writeFileSync(resolve(rootPy, 'pyatom.py'),
+        'import json\nprint(json.dumps(json.dumps({"ok": True, "turns": 99})))\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(rootPy, 'pyatom.py') } } };
+      await assert.rejects(
+        () => makeExecutor(rootPy, changeId, execPhases(2), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(rootPy, { recursive: true, force: true });
+    }
+  });
+
+  test('NFC/NFD aliasing: mirror attribution and override matching fold normalization', async () => {
+    const nfc = 'café-change';
+    const nfd = 'café-change';
+    assert.notEqual(nfc, nfd);
+    assert.equal(sameChangeId(nfc, nfd), true);
+    assert.equal(budgetOverrideApplies({ budget_override: nfd }, nfc), true);
+    assert.deepEqual(budgetOverrideUnknownPhases({ budget_override: nfd }, [nfc]), []);
+    // Mirror inside the NFC dir records the NFD spelling; the capped
+    // counter must still stop the phase.
+    const root = mkdtempSync(join(tmpdir(), 'evalid-m22s10-nfd-'));
+    try {
+      const changeRoot = resolve(root, 'specs', 'changes', nfc);
+      mkdirSync(changeRoot, { recursive: true });
+      writeFileSync(resolve(changeRoot, 'status.json'),
+        JSON.stringify({ change_id: nfd, status: 'active', phase_attempts: { execute: 1 } }),
+        'utf8');
+      const registry = mockRegistry(root, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false }; }`);
+      await assert.rejects(
+        () => makeExecutor(root, nfc, execPhases(1), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('phase ids unique under folding; Windows-alias id forms rejected', () => {
+    const root = mkdtempSync(join(tmpdir(), 'evalid-m22s10-ids-'));
+    try {
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'js', module: 'x.mjs' } } };
+      const ph = (id) => ({ id, atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'human' } });
+      const construct = (phases, changeId = 'chg-ok') => () => makeExecutor(root, changeId, phases, registry);
+      assert.throws(construct([ph('execute'), ph('Execute')]), /duplicate phase id/);
+      assert.throws(construct([ph('café'), ph('café')]), /duplicate phase id/);
+      for (const bad of ['foo.', 'foo ', 'foo:bar', 'CON', 'nul.txt', 'a|b']) {
+        assert.throws(construct([ph('execute')], bad), /invalid change_id/, bad);
+        assert.throws(construct([ph(bad)]), /invalid phase id/, bad);
+      }
+      assert.throws(() => ackPendingGate(root, 'execute.'), /Invalid phase/);
+      assert.doesNotThrow(construct([ph('execute'), ph('verify-consistency')]));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('integrity v2 digest covers with-args, agent config, condition-equals presence', async () => {
+    const phases = [{
+      id: 'verify', turn_budget: 3, budget_action: 'fail_loud',
+      atoms: [{ id: 'J1.tests.run', with: { commands: ['npm test'] } }],
+      gate: { type: 'skip' },
+    }];
+    const manifest = (p, registry = { atoms: {} }) => buildWorkflowManifest({
+      workflow: { name: 'w', track: 'lite' }, phases: p, registry,
+    });
+    const edited = structuredClone(phases);
+    edited[0].atoms[0].with.commands = ['true'];
+    assert.notEqual(manifest(phases).execution_policy_v2_digest,
+      manifest(edited).execution_policy_v2_digest);
+    const condAbsent = [{ id: 'x', condition: { input_field: 't' }, atoms: [], gate: { type: 'skip' } }];
+    const condNull = [{ id: 'x', condition: { input_field: 't', equals: null }, atoms: [], gate: { type: 'skip' } }];
+    assert.notEqual(manifest(condAbsent).execution_policy_v2_digest,
+      manifest(condNull).execution_policy_v2_digest);
+    const reg = (model) => ({ atoms: { 'A.agent': { type: 'agent_invoke', module: 'm.js', agent_config: { adapter: 'pi', model } } } });
+    const agentPhases = [{ id: 'execute', atoms: [{ id: 'A.agent' }], gate: { type: 'skip' } }];
+    assert.notEqual(manifest(agentPhases, reg('a')).execution_policy_v2_digest,
+      manifest(agentPhases, reg('b')).execution_policy_v2_digest);
+
+    // End to end: stamp from one with-args set, resume with edited
+    // args stops loud; a pre-v2 stamp (v2 digest deleted from both
+    // files) is accepted once and re-stamped.
+    const root = mkdtempSync(join(tmpdir(), 'evalid-m22s10-v2-'));
+    try {
+      const changeId = 'chg-m22s10-v2';
+      seedChange(root, changeId);
+      const registry = mockRegistry(root, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false }; }`);
+      const withPhases = (cmd) => [{
+        id: 'execute', turn_budget: 5, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run', with: { commands: [cmd] } }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      await assert.rejects(
+        () => makeExecutor(root, changeId, withPhases('npm test'), registry).run(),
+        /atom_failed/);
+      await assert.rejects(
+        () => makeExecutor(root, changeId, withPhases('true'), registry).run(),
+        /workflow_integrity_mismatch/);
+      for (const file of [
+        resolve(root, '.as-xflow', 'workflow-state.json'),
+        resolve(root, 'specs', 'changes', changeId, 'status.json'),
+      ]) {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        delete parsed.workflow_integrity.execution_policy_v2_digest;
+        writeFileSync(file, JSON.stringify(parsed), 'utf8');
+      }
+      await assert.rejects(
+        () => makeExecutor(root, changeId, withPhases('true'), registry).run(),
+        /atom_failed/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('J1: same-size rewrite with ns mtime restore re-runs (sealed and ignored)', () => {
+    const git = (cwd, args) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r;
+    };
+    const restoreMtime = (file, before) => {
+      const r = spawnSync('python3', ['-c',
+        `import os; os.utime(${JSON.stringify(file)}, ns=(${before.atimeNs}, ${before.mtimeNs}))`],
+      { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    function cell(mutate) {
+      const root = mkdtempSync(join(tmpdir(), 'evalid-m22s10-j1-'));
+      const marker = join(root, '..', `m22s10-marker-${Date.now()}-${Math.random()}.txt`);
+      const changeId = 'chg-m22s10-j1';
+      try {
+        git(root, ['init', '-q']);
+        git(root, ['config', 'user.email', 'test@example.com']);
+        git(root, ['config', 'user.name', 'Test']);
+        writeFileSync(resolve(root, 'a.txt'), 'base\n', 'utf8');
+        writeFileSync(resolve(root, '.gitignore'), 'ignored.txt\n', 'utf8');
+        git(root, ['add', '-A']);
+        git(root, ['commit', '-qm', 'base']);
+        writeFileSync(resolve(root, 'a.txt'), 'v2v2\n', 'utf8');
+        writeFileSync(resolve(root, 'ignored.txt'), 'AAAA\n', 'utf8');
+        const changeRoot = resolve(root, 'specs', 'changes', changeId);
+        mkdirSync(changeRoot, { recursive: true });
+        const command = `node -e "require('fs').appendFileSync('${marker}','x')"`;
+        const seal = spawnSync('python3', ['xflow/atoms/i6a_tdd_run.py',
+          '--project-root', root, '--change-id', changeId,
+          '--phase', 'green', '--test-command', command, '--expect', 'pass'],
+        { cwd: REPO_ROOT, encoding: 'utf8' });
+        assert.equal(seal.status, 0, seal.stderr || seal.stdout);
+        mutate(root, restoreMtime);
+        const r = spawnSync('python3', ['xflow/atoms/j1_tests_run.py',
+          '--project-root', root, '--change-id', changeId, '--commands', command],
+        { cwd: REPO_ROOT, encoding: 'utf8' });
+        assert.equal(r.status, 0, r.stderr || r.stdout);
+        const proof = JSON.parse(readFileSync(resolve(changeRoot, 'verify_proof.json'), 'utf8'));
+        return proof.results[0].deduplicated === true;
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+        rmSync(marker, { force: true });
+      }
+    }
+    // Control: untouched tree dedupes.
+    assert.equal(cell(() => {}), true);
+    // Sealed file forged back to the recorded anchor.
+    assert.equal(cell((root, restore) => {
+      const file = resolve(root, 'a.txt');
+      const before = statSync(file, { bigint: true });
+      writeFileSync(file, 'v9v9\n', 'utf8');
+      restore(file, before);
+    }), false);
+    // Ignored file forged the same way.
+    assert.equal(cell((root, restore) => {
+      const file = resolve(root, 'ignored.txt');
+      const before = statSync(file, { bigint: true });
+      writeFileSync(file, 'BBBB\n', 'utf8');
+      restore(file, before);
+    }), false);
   });
 });

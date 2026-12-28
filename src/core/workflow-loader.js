@@ -18,6 +18,7 @@ import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import * as yaml from 'js-yaml';
 import Ajv from 'ajv';
+import { isValidIdSegment, foldIdSegment } from './id-segment.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -82,15 +83,17 @@ export function load(workflowPath, { skipRuntimeChecks = false } = {}) {
     // M22 slice 8 (#269): phase ids become path segments
     // (pending-gates/<phase>.json) — reject separators at load,
     // symmetric with the slice-5 change_id rule.
-    if (typeof phase.id !== 'string' || phase.id.trim() === ''
-      || phase.id === '.' || phase.id === '..'
-      || /[/\\\0]/.test(phase.id)) {
+    if (!isValidIdSegment(phase.id)) {
       errors.push(`Invalid phase id ${JSON.stringify(phase.id)}: must be a single path segment`);
     }
-    if (seenPhaseIds.has(phase.id)) {
+    // M22 slice 10 (#273): duplicate under case/normalization
+    // folding shares one pending-gates file on insensitive
+    // filesystems — reject at load like exact duplicates.
+    const folded = foldIdSegment(phase.id);
+    if (seenPhaseIds.has(folded)) {
       errors.push(`Duplicate phase id "${phase.id}"`);
     }
-    seenPhaseIds.add(phase.id);
+    seenPhaseIds.add(folded);
     for (const atomRef of (phase.atoms || [])) {
       const atomDef = registry.atoms[atomRef.id];
       if (!atomDef) {
