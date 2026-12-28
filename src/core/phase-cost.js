@@ -81,7 +81,19 @@ export function extractTokenUsage(result) {
   const output = pickAcross(OUTPUT_KEYS, 'output');
   const cacheRead = pickAcross(CACHE_READ_KEYS);
   const cacheWrite = pickAcross(CACHE_WRITE_KEYS);
-  const turns = pickAcross(TURNS_KEYS);
+  // M22 slice 7 (#267): turns is the budget-checked field, so it
+  // takes the max across containers and aliases — first-non-null
+  // let a stray { turns: 0 } shadow usage.turns / turn_count and
+  // evade the reported-turns cap. Divergent duplicates are a
+  // malformed report; the larger value is the fail-safe reading.
+  // Token fields keep first-non-null accounting semantics.
+  let turns = null;
+  for (const container of containers) {
+    for (const key of TURNS_KEYS) {
+      const value = pickNumber(container, [key]);
+      if (value !== null && (turns === null || value > turns)) turns = value;
+    }
+  }
   let total = pickAcross(TOTAL_KEYS);
   if (total === null && (input !== null || output !== null || cacheRead !== null || cacheWrite !== null)) {
     total = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0);

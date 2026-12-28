@@ -913,3 +913,90 @@ describe('M22 slice 6 counter-alias audit (#265)', () => {
     }
   });
 });
+
+describe('M22 slice 7 counter/reporting audit (#267)', () => {
+  const makeExecutor = (root, changeId, phases, registry, input = {}) => new WorkflowExecutor({
+    workflow: WORKFLOW, phases, registry, projectRoot: root, changeId,
+    input: { remote_available: true, ...input }, exitOnFailure: false,
+  });
+  const execPhases = (cap, id = 'execute') => [{
+    id, label: id, required: true,
+    turn_budget: cap, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }],
+    gate: { type: 'skip', on_fail: 'stop' },
+  }];
+  const failRegistry = (root) => mockRegistry(root, 'I6a.tdd.run',
+    `export default async function run() { return { ok: false, error: 'still red' }; }`);
+  const editState = (root, fn) => {
+    const stateFile = resolve(root, '.as-xflow', 'workflow-state.json');
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    fn(state);
+    writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+  };
+
+  test('state without change_id still merges mirror counters (no refund)', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s7-nochg-'));
+    try {
+      const changeId = 'chg-m22s7-nochg';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /atom_failed/);
+      // Deleting change_id used to skip the mirror max-merge, so
+      // lowering the counter in the same file refunded the entry.
+      editState(projectRoot, (s) => { delete s.change_id; s.phase_attempts.execute = 0; });
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+      // Symmetric carry-over: status.json gone, change_id absent,
+      // counter intact — the counter must still carry over.
+      const changeRoot = resolve(projectRoot, 'specs', 'changes', changeId);
+      rmSync(resolve(changeRoot, 'status.json'));
+      editState(projectRoot, (s) => { delete s.change_id; s.phase_attempts.execute = 1; });
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('deleting the state integrity stamp does not launder a cap raise', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s7-stamp-'));
+    try {
+      const changeId = 'chg-m22s7-stamp';
+      seedChange(projectRoot, changeId);
+      const registry = failRegistry(projectRoot);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /atom_failed/);
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(1), registry).run(), /phase_budget_exceeded/);
+      // Cap raised 1 -> 99 with the state stamp deleted: the
+      // mirror stamp still carries the old policy and must stop it.
+      editState(projectRoot, (s) => { delete s.workflow_integrity; });
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(99), registry).run(), /workflow_integrity_mismatch/);
+      // The sanctioned path stays open: rerun preparation clears
+      // the stamp with a rerun marker and re-entry burns budget.
+      prepareWorkflowRerun({ workflow: WORKFLOW, phases: execPhases(99), projectRoot, changeId, phaseId: 'execute' });
+      await assert.rejects(() => makeExecutor(projectRoot, changeId, execPhases(99), registry).run(), /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('reported turns take the max across containers and aliases', () => {
+    assert.equal(extractTokenUsage({ turns: 0, usage: { turns: 999 } }).turns, 999);
+    assert.equal(extractTokenUsage({ turns: 0, turn_count: 999 }).turns, 999);
+    assert.equal(extractTokenUsage({ usage: { turns: 3 }, metrics: { turnCount: 7 } }).turns, 7);
+    assert.equal(extractTokenUsage({ turns: 5 }).turns, 5);
+  });
+
+  test('python atom pretty-printed JSON after log lines keeps reported turns', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s7-py-'));
+    try {
+      const changeId = 'chg-m22s7-py';
+      seedChange(projectRoot, changeId);
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'import json\nprint("[INFO] working")\nprint(json.dumps({"ok": True, "turns": 99}, indent=2))\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      await assert.rejects(
+        () => makeExecutor(projectRoot, changeId, execPhases(6), registry).run(),
+        /phase_budget_exceeded/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});

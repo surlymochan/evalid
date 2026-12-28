@@ -1115,7 +1115,8 @@ export class WorkflowExecutor {
         const whole = JSON.parse(stdout.trim());
         if (whole && typeof whole === 'object' && !Array.isArray(whole)) parsed = whole;
       } catch {
-        for (const line of stdout.trim().split('\n').reverse()) {
+        const lines = stdout.trim().split('\n');
+        for (const line of [...lines].reverse()) {
           try {
             const candidate = JSON.parse(line.trim());
             if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
@@ -1123,6 +1124,31 @@ export class WorkflowExecutor {
               break;
             }
           } catch { /* keep scanning upward */ }
+        }
+        // M22 slice 7 (#267): a pretty-printed (multi-line) JSON
+        // report after log lines parsed neither whole nor per
+        // line, silently dropping reported turns again. Scan
+        // brace-delimited blocks in the tail, latest block first
+        // (same last-report-wins rule as the per-line scan),
+        // with a bounded attempt count.
+        if (Object.keys(parsed).length === 0) {
+          const floor = Math.max(0, lines.length - 500);
+          let attempts = 0;
+          outer: for (let start = lines.length - 1; start >= floor; start -= 1) {
+            if (!lines[start].trim().startsWith('{')) continue;
+            for (let end = lines.length - 1; end >= start; end -= 1) {
+              if (!lines[end].trim().endsWith('}')) continue;
+              attempts += 1;
+              if (attempts > 2000) break outer;
+              try {
+                const candidate = JSON.parse(lines.slice(start, end + 1).join('\n'));
+                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+                  parsed = candidate;
+                  break outer;
+                }
+              } catch { /* not a JSON block; keep scanning */ }
+            }
+          }
         }
       }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
@@ -1465,13 +1491,42 @@ export class WorkflowExecutor {
         // carries one; legacy state without it is stamped on the
         // next save.
         this.checkIntegrityDigests(parsed?.workflow_integrity, 'state');
+        // M22 slice 7 (#267): state with no change_id at all (an
+        // E1/E2 round-trip through workflow-state.js, or the field
+        // deleted by hand) is still this change's state for budget
+        // purposes — requiring strict equality skipped the mirror
+        // max-merge and the counter carry-over below, so deleting
+        // one field plus lowering one counter refunded entries
+        // past a fail-loud cap. The mirror itself is verified by
+        // its own change_id (mirrorCounters), and merging counters
+        // only ever raises them, so treating absent as same-change
+        // is the fail-safe side.
+        const sameChange = Boolean(this.changeId)
+          && (!parsed?.change_id || parsed.change_id === this.changeId);
+        // M22 slice 7 (#267): a state stamp that is missing (or
+        // missing its policy digest) no longer launders a workflow
+        // edit — the mirror stamp is checked instead. The one
+        // sanctioned stamp-clearing path, rerun preparation, marks
+        // the state with a rerun request, so it stays exempt; a
+        // legacy mirror without a stamp still passes and is
+        // re-stamped on the next save. When the state stamp is
+        // complete the mirror is not re-checked: a crash between
+        // saveState's two writes legitimately leaves it one save
+        // behind.
+        const stamp = parsed?.workflow_integrity;
+        if (sameChange && !(parsed?.rerun && typeof parsed.rerun === 'object' && parsed.rerun.phase_id)
+          && (!stamp?.digest || !stamp?.execution_policy_digest)) {
+          const status = this.readChangeStatus();
+          if (status && status.change_id === this.changeId) {
+            this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
+          }
+        }
         // M22 slice 4 (#261): a missing status.json still resets
         // the resume position of stale global state (the change was
         // never initialized or was deleted), but the phase-budget
         // counters of this change carry over — deleting one of the
         // two state files was a silent counter reset past a
-        // fail-loud cap. Unattributable legacy state (no change_id)
-        // starts fully fresh as before.
+        // fail-loud cap.
         if (this.changeStatusFile && !existsSync(this.changeStatusFile)) {
           return {
             workflow: this.workflow.name,
@@ -1479,7 +1534,7 @@ export class WorkflowExecutor {
             started_at: new Date().toISOString(),
             completed_phases: [],
             last_completed_phase: null,
-            ...(this.changeId && parsed?.change_id === this.changeId
+            ...(sameChange
               && parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
               ? { phase_attempts: parsed.phase_attempts }
               : {}),
@@ -1497,11 +1552,12 @@ export class WorkflowExecutor {
         // merge state and mirror per phase by max. A crash inside
         // that override save resurrects the old counter and the
         // driver overrides once more; that is the fail-safe side.
-        // The mirror's policy digest is not re-checked here: a
-        // sanctioned rerun after a workflow edit clears the state
-        // stamp while the mirror still carries the old one, and
-        // the state-side digest check above already ran.
-        if (this.changeId && parsed?.change_id === this.changeId) {
+        // The mirror's policy digest is not re-checked here when
+        // the state stamp is complete (slice 7 above covers the
+        // incomplete-stamp case): a sanctioned rerun after a
+        // workflow edit clears the state stamp while the mirror
+        // still carries the old one.
+        if (sameChange) {
           const mirror = this.mirrorCounters({ checkIntegrity: false });
           if (mirror) {
             const merged = {};
@@ -1600,6 +1656,10 @@ export class WorkflowExecutor {
 
   saveState(state) {
     const payload = { ...state, updated_at: new Date().toISOString() };
+    // M22 slice 7 (#267): stamp the change attribution when the
+    // loaded state carried none, so the counters on disk are never
+    // left unattributable for the next load's mirror merge.
+    if (this.changeId && !payload.change_id) payload.change_id = this.changeId;
     // Stamp digests only: the full execution_policy stays in the
     // workflow_started log event. Stamping it into state also
     // mirrors it into specs/changes/<id>/status.json, where its
