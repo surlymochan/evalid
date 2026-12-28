@@ -149,13 +149,16 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def stat_anchor(path: Path) -> list | None:
-    """[size, mtime_ns, inode] for a file, or None when it cannot be stat'ed.
+    """[size, mtime_ns, inode, mode, is_symlink] for a file, or None.
 
     The anchor is the cheap identity a later gate stats first: when the
     anchor still matches the one recorded at seal time, the bytes the seal
     hashed cannot have changed without a same-size same-nanosecond rewrite
     (the same heuristic git uses for its index). Any anchor mismatch falls
     back to a full re-read and re-hash, so the check never weakens.
+    M22 slice 9 (#271): mode and symlink-ness join the anchor — a sealed
+    script losing its exec bit (or being replaced by a symlink to
+    identical bytes) deduped past a tree whose test outcome flips.
     """
     try:
         st = path.stat()
@@ -163,7 +166,8 @@ def stat_anchor(path: Path) -> list | None:
         return None
     if not path.is_file():
         return None
-    return [st.st_size, st.st_mtime_ns, st.st_ino]
+    return [st.st_size, st.st_mtime_ns, st.st_ino,
+            st.st_mode & 0o7777, 1 if path.is_symlink() else 0]
 
 
 def read_with_anchor(path: Path) -> tuple[bytes, list | None]:
@@ -258,6 +262,16 @@ def verify_hashes_by_stat(root: Path, hashes: dict, stats: dict | None) -> dict:
             current = stat_anchor(full)
             if current is not None and list(current) == list(anchor):
                 stat_checked += 1
+                continue
+            # M22 slice 9 (#271): mode/symlink drift mismatches even
+            # when the bytes still hash the same — the tree the seal
+            # attested is not the tree on disk. Legacy 3-field
+            # anchors carry no mode and keep the hash fallback.
+            if (current is not None and len(anchor) >= 4 and len(current) >= 4
+                    and (anchor[3] != current[3]
+                         or (len(anchor) >= 5 and len(current) >= 5
+                             and anchor[4] != current[4]))):
+                mismatched.append(rel)
                 continue
         reread.append(rel)
         if not full.is_file():
@@ -422,6 +436,45 @@ def ignored_file_anchors(project_root: Path) -> dict | None:
     return anchors
 
 
+EMPTY_DIR_CAP = 5000
+
+
+def empty_dir_paths(project_root: Path) -> list | None:
+    """Sorted rel paths of empty directories, or None on overflow.
+
+    M22 slice 9 (#271): git status and ignored-file anchors are both
+    blind to empty directories — one created (or removed) after the
+    green seal deduped past a moved tree. The seal records the set
+    in snapshot_scope and J1 requires the same set. Executor
+    bookkeeping (.as-xflow/, specs/changes/) and dependency/cache
+    dirs (SKIP_DIR_NAMES) are excluded, same as ignored anchors.
+    """
+    empty: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(project_root):
+        rel_dir = Path(dirpath).relative_to(project_root).as_posix()
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in SKIP_DIR_NAMES
+            and not (rel_dir in ("", ".") and name == ".as-xflow")
+            and not (rel_dir == "specs" and name == "changes")
+        ]
+        if rel_dir in ("", "."):
+            continue
+        if not dirnames and not filenames:
+            # A directory holding only a symlink still lists it in
+            # dirnames/filenames via os.walk; truly empty means no
+            # entries at all.
+            try:
+                if os.listdir(dirpath):
+                    continue
+            except OSError:
+                return None
+            if len(empty) >= EMPTY_DIR_CAP:
+                return None
+            empty.append(rel_dir)
+    return sorted(empty)
+
+
 def snapshot_scope(project_root: Path, change_id: str, command: str | None) -> dict | None:
     """Files the proof actually depends on (issue #5 P1-4).
 
@@ -495,7 +548,8 @@ def write_snapshot(project_root: Path, change_id: str, phase: str, attempt: int,
         if copy_anchor is not None:
             copy_stats[rel] = copy_anchor
     scope = {**scope, "files": sorted(hashes), "file_stats": file_stats, "copy_stats": copy_stats,
-             "ignored": ignored_file_anchors(project_root)}
+             "ignored": ignored_file_anchors(project_root),
+             "empty_dirs": empty_dir_paths(project_root)}
     return hashes, scope
 
 

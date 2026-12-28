@@ -31,12 +31,34 @@ function pickNumber(source, keys) {
     // M22 slice 4 (#261): only real numbers and plain numeric strings
     // count. Number() coercion turned '' into 0, true into 1 and [99]
     // into 99 — malformed reports must be ignored, not reinterpreted.
+    // M22 slice 9 (#271): sign/exponent numeric strings ("+99",
+    // "1e2") are plain numeric reports too — dropping them evaded
+    // the reported-turns cap exactly like a missing field.
     const value = typeof raw === 'number'
       ? raw
-      : (typeof raw === 'string' && /^-?\d+(\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+      : (typeof raw === 'string'
+        && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
+        ? Number(raw.trim()) : NaN);
     if (Number.isFinite(value) && value >= 0) return value;
   }
   return null;
+}
+
+// M22 slice 9 (#271): turns is the budget-checked field, so a
+// non-finite report (JS Infinity, JSON 1e400, "1e400") must read as
+// huge, not as absent — dropping it evaded the reported-turns cap
+// with a value that is unambiguously over any cap. Capped at
+// MAX_SAFE_INTEGER so the ledger stays JSON-representable.
+function pickTurnsValue(source, key) {
+  if (!source || typeof source !== 'object') return null;
+  const raw = source[key];
+  if (raw === Infinity) return Number.MAX_SAFE_INTEGER;
+  if (typeof raw === 'string'
+    && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
+    && Number(raw.trim()) === Infinity) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  return pickNumber(source, [key]);
 }
 
 // Bare `input` / `output` are the normalized agent-stream usage shape
@@ -63,8 +85,27 @@ function pickBareNumber(source, key) {
  */
 export function extractTokenUsage(result) {
   if (!result || typeof result !== 'object') return null;
-  const containers = [result, result.usage, result.token_usage, result.metrics]
-    .filter((container) => container && typeof container === 'object');
+  // M22 slice 9 (#271): array containers flatten — a report shaped
+  // [{turns: 99}] or usage: [{turns: 99}] lost its turns entirely.
+  const flatten = (value) => (Array.isArray(value)
+    ? value.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+    : (value && typeof value === 'object' ? [value] : []));
+  const containers = [
+    ...flatten(result),
+    ...flatten(result.usage),
+    ...flatten(result.token_usage),
+    ...flatten(result.metrics),
+  ];
+  // M22 slice 9 (#271): generic wrapper containers (data / result)
+  // contribute turns only — token fields keep accounting semantics
+  // on the usage-shaped containers above, so payload tokens under
+  // data are never misread as usage, but a wrapped turns report
+  // still feeds the budget check.
+  const turnContainers = [
+    ...containers,
+    ...flatten(result.data),
+    ...flatten(result.result),
+  ];
   // M22 slice 4 (#261): merge across containers, first non-null per
   // field. Returning the first container with any field let a stray
   // top-level { tokens: 1 } shadow usage.turns and evade the
@@ -88,9 +129,9 @@ export function extractTokenUsage(result) {
   // malformed report; the larger value is the fail-safe reading.
   // Token fields keep first-non-null accounting semantics.
   let turns = null;
-  for (const container of containers) {
+  for (const container of turnContainers) {
     for (const key of TURNS_KEYS) {
-      const value = pickNumber(container, [key]);
+      const value = pickTurnsValue(container, key);
       if (value !== null && (turns === null || value > turns)) turns = value;
     }
   }

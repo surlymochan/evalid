@@ -83,6 +83,14 @@
  * comma-split/trimmed like the string form; phase ids with path
  * separators are rejected. J1 dedupe also voids on ignored-tree
  * drift and assume-unchanged/skip-worktree entries (j1_tests_run.py).
+ * M22 slice 9 (#271): non-finite counters/turns (1e400) read as
+ * huge instead of refunding/dropping; reported turns also read
+ * sign/exponent strings, data/result wrappers and array-form
+ * reports; malformed --budget-override forms warn instead of
+ * silently no-oping; mirror attribution accepts case-only
+ * change_id differences; CLI nested keys reject prototype-pollution
+ * segments; J1 dedupe also voids on deleted-at-seal files restored,
+ * sealed-file mode/symlink drift, and empty-directory drift.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -164,17 +172,69 @@ export function setPhaseAttempt(attempts, phaseId, value) {
 
 export function budgetOverrideUnknownPhases(input, phaseIds) {
   const override = input?.budget_override;
+  if (override === undefined || override === null || override === true) return [];
   const known = new Set(phaseIds || []);
+  // M22 slice 9 (#271): malformed forms (false, a number, an object,
+  // non-string array entries) used to no-op silently with no warning
+  // — the slice-4 driver-loop trap in its remaining forms. Surface
+  // them through the same unknown-phase warning.
+  const malformed = (value) => `(${Array.isArray(value) ? 'array' : typeof value} form)`;
   let names = [];
   if (typeof override === 'string') {
     names = override.split(',').map((part) => part.trim());
   } else if (Array.isArray(override)) {
-    names = override.filter((entry) => typeof entry === 'string')
-      .flatMap((entry) => entry.split(',').map((part) => part.trim()));
+    for (const entry of override) {
+      if (entry === true) continue;
+      if (typeof entry === 'string') {
+        names.push(...entry.split(',').map((part) => part.trim()));
+      } else {
+        names.push(malformed(entry));
+      }
+    }
   } else {
-    return [];
+    return [malformed(override)];
   }
   return names.filter((name) => name !== 'true' && !known.has(name));
+}
+
+// M22 slice 9 (#271): a persisted counter of 1e400 (valid JSON,
+// parses to Infinity) sanitized to 0 and refunded the cap. A
+// non-finite positive counter is unambiguously over any cap — read
+// it as huge (fail-safe), never as a fresh start. Negative/NaN/
+// string counters still sanitize to 0 (slice 2/4 semantics).
+export function sanitizePhaseAttempt(value) {
+  if (value === Infinity) return Number.MAX_SAFE_INTEGER;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
+// M22 slice 9 (#271): change attribution for the status mirror. The
+// mirror lives under specs/changes/<id>/, so the path attributes it;
+// on a case-insensitive filesystem the same change dir presents with
+// a case-only-different change_id inside status.json, and rejecting
+// it as another change's mirror reset the counters. Exact-different
+// ids still reject.
+export function sameChangeId(a, b) {
+  return typeof a === 'string' && typeof b === 'string'
+    && (a === b || a.toLowerCase() === b.toLowerCase());
+}
+
+// M22 slice 9 (#271): a JS/agent atom returning an array report
+// ([{ok:true, turns:99}]) spread into {0: {...}, ok: true} and its
+// turns never reached the budget check — same array-form hole as
+// the python stdout path. Normalize arrays explicitly: any
+// ok:false element fails, turns carry over for enforcement.
+export function normalizeAtomOutput(output) {
+  if (Array.isArray(output)) {
+    const turns = extractTokenUsage(output)?.turns || 0;
+    return {
+      ok: !output.some((entry) => entry && typeof entry === 'object' && entry.ok === false),
+      value: output,
+      ...(turns > 0 ? { turns } : {}),
+    };
+  }
+  return output && typeof output === 'object' ? output : { ok: true, value: output };
 }
 
 /**
@@ -718,9 +778,7 @@ export class WorkflowExecutor {
         // M22 slice 4 (#261): a positive float counter floors
         // instead of resetting to 0 (hand-edited 2.5 must not evade
         // a cap of 2); strings/negatives still sanitize to 0.
-        const priorAttempts = typeof rawPrior === 'number' && Number.isFinite(rawPrior) && rawPrior > 0
-          ? Math.floor(rawPrior)
-          : 0;
+        const priorAttempts = sanitizePhaseAttempt(rawPrior);
         // M22 slice 1 (#255): explicit --budget-override resets the
         // entry counter for this phase; logged, never silent.
         // M22 slice 2 (#257): only when the next entry would exceed
@@ -1138,16 +1196,36 @@ export class WorkflowExecutor {
       // parses as a JSON object.
       let parsed = {};
       const turnCandidates = [];
+      // M22 slice 9 (#271): array-form reports ([{"ok":true,
+      // "turns":99}]) flatten into candidates — rejecting arrays
+      // lost the turns entirely while the exit code waved the atom
+      // through. The first object element claims `parsed` (an
+      // ok:false element fails the atom, fail-safe); turns merge
+      // by max across every candidate below.
       const noteCandidate = (candidate) => {
-        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        if (Array.isArray(candidate)) {
+          let first = null;
+          for (const entry of candidate) {
+            const noted = noteCandidate(entry);
+            if (noted && !first) first = noted;
+          }
+          if (candidate.some((entry) => entry && typeof entry === 'object' && entry.ok === false)) {
+            return { ok: false };
+          }
+          return first;
+        }
+        if (candidate && typeof candidate === 'object') {
           turnCandidates.push(candidate);
           return candidate;
         }
         return null;
       };
+      const maxCandidateTurns = () => Math.max(0,
+        ...turnCandidates.map((c) => extractTokenUsage(c)?.turns || 0));
       try {
         const whole = JSON.parse(stdout.trim());
-        if (noteCandidate(whole)) parsed = whole;
+        const noted = noteCandidate(whole);
+        if (noted) parsed = Array.isArray(whole) ? noted : whole;
       } catch {
         const lines = stdout.trim().split('\n');
         // M22 slice 8 (#269): collect every JSON-object line in the
@@ -1173,8 +1251,6 @@ export class WorkflowExecutor {
         // the report past the old 500-line floor — and the scan also
         // runs when a trailing JSON line already claimed `parsed`
         // but no candidate reported turns yet.
-        const maxCandidateTurns = () => Math.max(0,
-          ...turnCandidates.map((c) => extractTokenUsage(c)?.turns || 0));
         if (Object.keys(parsed).length === 0 || maxCandidateTurns() === 0) {
           let attempts = 0;
           outer: for (let start = lines.length - 1; start >= floor; start -= 1) {
@@ -1194,10 +1270,12 @@ export class WorkflowExecutor {
             }
           }
         }
-        const reportedTurns = maxCandidateTurns();
-        if (reportedTurns > (extractTokenUsage(parsed)?.turns || 0)) {
-          parsed = { ...parsed, turns: reportedTurns };
-        }
+      }
+      // Turns merge by max across candidates on every parse path
+      // (whole-stdout array form included, slice 9 #271).
+      const reportedTurns = maxCandidateTurns();
+      if (reportedTurns > (extractTokenUsage(parsed)?.turns || 0)) {
+        parsed = { ...parsed, turns: reportedTurns };
       }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
       // M20 slice 1 (#236): a failing gate atom's stdout carries the
@@ -1262,7 +1340,7 @@ export class WorkflowExecutor {
         input: this.input,
         runtime: this.runtime,
       });
-      const normalized = output && typeof output === 'object' ? output : { ok: true, value: output };
+      const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
       // used to read as truthy/falsy by accident, not by intent.
@@ -1298,7 +1376,7 @@ export class WorkflowExecutor {
         runtime: this.runtime,
         atomDef: { id: atomRef.id, ...def },
       });
-      const normalized = output && typeof output === 'object' ? output : { ok: true, value: output };
+      const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
       // used to read as truthy/falsy by accident, not by intent.
@@ -1453,7 +1531,7 @@ export class WorkflowExecutor {
             // previous change's approval used to wave the next
             // change's human gate straight through.
             if (pending.status === 'approved'
-              && (!this.changeId || pending.change_id === this.changeId)) {
+              && (!this.changeId || sameChangeId(pending.change_id, this.changeId))) {
               console.log(`  ✓ Human gate approved: ${phase.id}`);
               return { ok: true, verdict: 'approved', gate_file: gateFile };
             }
@@ -1522,7 +1600,7 @@ export class WorkflowExecutor {
           + 'inspect it, then delete it to start fresh — budget counters were not silently reset');
       }
       {
-        if (this.changeId && parsed?.change_id && parsed.change_id !== this.changeId) {
+        if (this.changeId && parsed?.change_id && !sameChangeId(parsed.change_id, this.changeId)) {
           // M22 slice 5 (#263): switching changes A→B→A used to
           // reset A's counters — the global state file held B's,
           // and A's own status.json mirror was never consulted.
@@ -1550,7 +1628,7 @@ export class WorkflowExecutor {
         // only ever raises them, so treating absent as same-change
         // is the fail-safe side.
         const sameChange = Boolean(this.changeId)
-          && (!parsed?.change_id || parsed.change_id === this.changeId);
+          && (!parsed?.change_id || sameChangeId(parsed.change_id, this.changeId));
         // M22 slice 7 (#267): a state stamp that is missing (or
         // missing its policy digest) no longer launders a workflow
         // edit — the mirror stamp is checked instead. The one
@@ -1572,7 +1650,7 @@ export class WorkflowExecutor {
           // stamps the field). Requiring strict equality let deleting
           // the field skip both this stamp check and the counter
           // max-merge below. A *different* change_id still rejects.
-          if (status && (!status.change_id || status.change_id === this.changeId)) {
+          if (status && (!status.change_id || sameChangeId(status.change_id, this.changeId))) {
             this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
           }
         }
@@ -1616,8 +1694,7 @@ export class WorkflowExecutor {
           const mirror = this.mirrorCounters({ checkIntegrity: false });
           if (mirror) {
             const merged = {};
-            const sanitize = (value) => (typeof value === 'number'
-              && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+            const sanitize = sanitizePhaseAttempt;
             const fromState = (parsed.phase_attempts && typeof parsed.phase_attempts === 'object'
               && !Array.isArray(parsed.phase_attempts)) ? parsed.phase_attempts : {};
             for (const phaseId of new Set([...Object.keys(fromState), ...Object.keys(mirror)])) {
@@ -1669,7 +1746,7 @@ export class WorkflowExecutor {
     // M22 slice 8 (#269): missing change_id = path-attributed (see
     // loadState); a different change_id is another change's mirror
     // copied in and still rejects.
-    if (!status || (status.change_id && status.change_id !== this.changeId)) return null;
+    if (!status || (status.change_id && !sameChangeId(status.change_id, this.changeId))) return null;
     const attempts = status.phase_attempts;
     if (!attempts || typeof attempts !== 'object' || Array.isArray(attempts)) return null;
     if (checkIntegrity) this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
