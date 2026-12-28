@@ -75,6 +75,14 @@
  * phase id'd `__proto__` persists its counter as an own property
  * instead of vanishing into the prototype setter; duplicate
  * phase ids are rejected instead of sharing one counter.
+ * M22 slice 8 (#269): a mirror without change_id is path-attributed
+ * (deleting the field no longer skips the max-merge or the stamp
+ * check); python-atom reported turns merge by max across stdout
+ * JSON candidates (trailing JSON log lines and long log tails no
+ * longer shadow the report); --budget-override array entries are
+ * comma-split/trimmed like the string form; phase ids with path
+ * separators are rejected. J1 dedupe also voids on ignored-tree
+ * drift and assume-unchanged/skip-worktree entries (j1_tests_run.py).
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -120,17 +128,23 @@ export function phaseBudgetAction(phase) {
 // arrives as the string form).
 export function budgetOverrideApplies(input, phaseId) {
   const override = input?.budget_override;
-  if (override === true || override === 'true') return true;
-  if (Array.isArray(override)) {
-    // Repeated CLI flags can mix bare and named forms
-    // (`--budget-override --budget-override execute` parses to
-    // [true, 'execute']); the bare form means all phases.
-    return override.includes(true) || override.includes('true') || override.includes(phaseId);
+  if (override === true) return true;
+  // M22 slice 8 (#269): normalize every form the same way the
+  // unknown-phase warning does — comma-split and trim string entries
+  // in arrays too. Repeated flags (`--budget-override execute,verify
+  // --budget-override plan`) parse to ['execute,verify', 'plan'];
+  // without the split the named phases silently never reset and the
+  // warning (which does split) said nothing. A 'true' part in any
+  // form is the bare all-phases override.
+  const entries = Array.isArray(override) ? override : [override];
+  const parts = [];
+  for (const entry of entries) {
+    if (entry === true) return true;
+    if (typeof entry === 'string') {
+      parts.push(...entry.split(',').map((part) => part.trim()));
+    }
   }
-  if (typeof override === 'string') {
-    return override.split(',').map((part) => part.trim()).includes(phaseId);
-  }
-  return false;
+  return parts.includes('true') || parts.includes(phaseId);
 }
 
 // M22 slice 4 (#261): phase names in --budget-override that match no
@@ -236,6 +250,18 @@ export class WorkflowExecutor {
     // its first entry. Reject loud instead of miscounting.
     const seenPhaseIds = new Set();
     for (const phase of this.phases || []) {
+      // M22 slice 8 (#269): a phase id becomes a path segment too
+      // (pending-gates/<phase>.json, <phase>.json judge artifacts) —
+      // the symmetric hole to the slice-5 change_id rejection. A
+      // separator id wrote the human-gate record outside
+      // pending-gates/ instead of pausing where gate ack looks.
+      if (typeof phase.id !== 'string' || phase.id.trim() === ''
+        || phase.id === '.' || phase.id === '..'
+        || /[/\\\0]/.test(phase.id)) {
+        throw new Error(
+          `invalid phase id ${JSON.stringify(phase.id)}: `
+          + 'must be a single path segment (no "/", "\\", "." or "..")');
+      }
       if (seenPhaseIds.has(phase.id)) {
         throw new Error(`duplicate phase id ${JSON.stringify(phase.id)} in workflow "${workflow?.name || 'unknown'}"`);
       }
@@ -1111,18 +1137,30 @@ export class WorkflowExecutor {
       // the budget check. Fall back to the last stdout line that
       // parses as a JSON object.
       let parsed = {};
+      const turnCandidates = [];
+      const noteCandidate = (candidate) => {
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          turnCandidates.push(candidate);
+          return candidate;
+        }
+        return null;
+      };
       try {
         const whole = JSON.parse(stdout.trim());
-        if (whole && typeof whole === 'object' && !Array.isArray(whole)) parsed = whole;
+        if (noteCandidate(whole)) parsed = whole;
       } catch {
         const lines = stdout.trim().split('\n');
-        for (const line of [...lines].reverse()) {
+        // M22 slice 8 (#269): collect every JSON-object line in the
+        // tail, not just the last — a trailing JSON log line
+        // ({"ok":true} heartbeat) after the report shadowed the
+        // report's turns under last-object-wins. The last object
+        // still wins for ok/fields; turns merge by max below, the
+        // same fail-safe reading as slice 7's container max.
+        const floor = Math.max(0, lines.length - 5000);
+        for (let i = lines.length - 1; i >= floor; i -= 1) {
           try {
-            const candidate = JSON.parse(line.trim());
-            if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-              parsed = candidate;
-              break;
-            }
+            const candidate = noteCandidate(JSON.parse(lines[i].trim()));
+            if (candidate && Object.keys(parsed).length === 0) parsed = candidate;
           } catch { /* keep scanning upward */ }
         }
         // M22 slice 7 (#267): a pretty-printed (multi-line) JSON
@@ -1130,9 +1168,14 @@ export class WorkflowExecutor {
         // line, silently dropping reported turns again. Scan
         // brace-delimited blocks in the tail, latest block first
         // (same last-report-wins rule as the per-line scan),
-        // with a bounded attempt count.
-        if (Object.keys(parsed).length === 0) {
-          const floor = Math.max(0, lines.length - 500);
+        // with a bounded attempt count. Slice 8: the window is the
+        // same 5000-line tail — 600 trailing log lines used to push
+        // the report past the old 500-line floor — and the scan also
+        // runs when a trailing JSON line already claimed `parsed`
+        // but no candidate reported turns yet.
+        const maxCandidateTurns = () => Math.max(0,
+          ...turnCandidates.map((c) => extractTokenUsage(c)?.turns || 0));
+        if (Object.keys(parsed).length === 0 || maxCandidateTurns() === 0) {
           let attempts = 0;
           outer: for (let start = lines.length - 1; start >= floor; start -= 1) {
             if (!lines[start].trim().startsWith('{')) continue;
@@ -1141,14 +1184,19 @@ export class WorkflowExecutor {
               attempts += 1;
               if (attempts > 2000) break outer;
               try {
-                const candidate = JSON.parse(lines.slice(start, end + 1).join('\n'));
-                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-                  parsed = candidate;
+                const candidate = noteCandidate(
+                  JSON.parse(lines.slice(start, end + 1).join('\n')));
+                if (candidate) {
+                  if (Object.keys(parsed).length === 0) parsed = candidate;
                   break outer;
                 }
               } catch { /* not a JSON block; keep scanning */ }
             }
           }
+        }
+        const reportedTurns = maxCandidateTurns();
+        if (reportedTurns > (extractTokenUsage(parsed)?.turns || 0)) {
+          parsed = { ...parsed, turns: reportedTurns };
         }
       }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
@@ -1517,7 +1565,14 @@ export class WorkflowExecutor {
         if (sameChange && !(parsed?.rerun && typeof parsed.rerun === 'object' && parsed.rerun.phase_id)
           && (!stamp?.digest || !stamp?.execution_policy_digest)) {
           const status = this.readChangeStatus();
-          if (status && status.change_id === this.changeId) {
+          // M22 slice 8 (#269): a mirror without change_id is still
+          // this change's mirror — it lives under
+          // specs/changes/<id>/, so the path attributes it (ceremony
+          // bookkeeping also writes status.json before any saveState
+          // stamps the field). Requiring strict equality let deleting
+          // the field skip both this stamp check and the counter
+          // max-merge below. A *different* change_id still rejects.
+          if (status && (!status.change_id || status.change_id === this.changeId)) {
             this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');
           }
         }
@@ -1611,7 +1666,10 @@ export class WorkflowExecutor {
   mirrorCounters({ checkIntegrity = true } = {}) {
     if (!this.changeId || !this.changeStatusFile) return null;
     const status = this.readChangeStatus();
-    if (!status || status.change_id !== this.changeId) return null;
+    // M22 slice 8 (#269): missing change_id = path-attributed (see
+    // loadState); a different change_id is another change's mirror
+    // copied in and still rejects.
+    if (!status || (status.change_id && status.change_id !== this.changeId)) return null;
     const attempts = status.phase_attempts;
     if (!attempts || typeof attempts !== 'object' || Array.isArray(attempts)) return null;
     if (checkIntegrity) this.checkIntegrityDigests(status.workflow_integrity, 'status mirror');

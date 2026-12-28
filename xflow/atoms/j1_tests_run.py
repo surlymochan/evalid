@@ -25,6 +25,13 @@ re-running the full suite on the identical tree. Any drift — different
 command, changed file, new unsealed file, moved HEAD, broken binding —
 falls back to a real run. J1 stays a spine atom: it still attests the
 same command on the same tree, it just stops paying for it twice.
+
+M22 slice 8 (#269): drift invisible to `git status` also voids dedupe
+— gitignored files created/edited after the seal (anchors recorded in
+snapshot_scope at seal time), files hidden via .git/info/exclude, and
+tracked files under --assume-unchanged / --skip-worktree. Status is
+parsed with -z so non-ASCII sealed names dedupe instead of always
+re-running.
 """
 import sys, os, json, argparse, subprocess, re
 from datetime import datetime, timezone
@@ -145,18 +152,52 @@ def green_proof_covers(project_root, change_id, command, proof):
         sealed_head = proof.get('git_head')
         if sealed_head and tdd_lib.git_head(root) != sealed_head:
             return False
+        change_prefix = f'specs/changes/{change_id}/'
+        # M22 slice 8 (#269): git status cannot see ignored files, so
+        # ignored drift (created/edited after the seal, or hidden via
+        # .git/info/exclude) deduped past a moved tree. The seal
+        # records ignored-file anchors in snapshot_scope; require the
+        # same set with the same anchors. A scoped proof without the
+        # record (sealed before slice 8) cannot prove the ignored
+        # tree — run for real once. Non-git legacy proofs (no scope)
+        # keep the walk fallback below.
+        if isinstance(scope, dict) and scope:
+            sealed_ignored = scope.get('ignored', 'missing')
+            if sealed_ignored == 'missing' or sealed_ignored is None:
+                return False
+            if tdd_lib.ignored_file_anchors(root) != sealed_ignored:
+                return False
+            # Tracked files hidden from status by --assume-unchanged
+            # (lowercase tag) or --skip-worktree ('S') can drift
+            # invisibly the same way; any such entry voids dedupe.
+            ls = subprocess.run(
+                ['git', 'ls-files', '-v', '-z'],
+                cwd=project_root, capture_output=True, timeout=30)
+            if ls.returncode != 0:
+                return False
+            for entry in ls.stdout.decode('utf-8', errors='replace').split('\0'):
+                if len(entry) >= 2 and (entry[0].islower() or entry[0] == 'S'):
+                    return False
         # A file created/changed after the seal is not in file_hashes;
         # any dirty or untracked path outside the change dir that the
         # seal does not cover means the tree moved — run for real.
+        # M22 slice 8 (#269): -z porcelain, like tdd_lib — the plain
+        # form C-quotes non-ASCII paths, which never matched
+        # file_hashes and silently disabled dedupe for such trees.
         status = subprocess.run(
-            ['git', 'status', '--porcelain', '--untracked-files=all'],
-            cwd=project_root, capture_output=True, text=True, timeout=30)
-        change_prefix = f'specs/changes/{change_id}/'
+            ['git', 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+            cwd=project_root, capture_output=True, timeout=30)
         if status.returncode == 0:
-            for line in status.stdout.splitlines():
-                path = line[3:].strip().strip('"')
-                if ' -> ' in path:
-                    path = path.split(' -> ', 1)[1]
+            entries = status.stdout.decode('utf-8', errors='replace').split('\0')
+            index = 0
+            while index < len(entries):
+                entry = entries[index]
+                index += 1
+                if len(entry) < 4:
+                    continue
+                code, path = entry[:2], entry[3:]
+                if 'R' in code or 'C' in code:
+                    index += 1  # rename/copy source path follows
                 if not path or path.startswith(change_prefix):
                     continue
                 if path not in proof['file_hashes']:

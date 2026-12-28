@@ -35,6 +35,13 @@ export function listPendingGates(projectRoot = process.cwd()) {
 }
 
 export function ackPendingGate(projectRoot = process.cwd(), phase, options = {}) {
+  // M22 slice 8 (#269): the phase argument becomes a path segment —
+  // a separator form (`../workflow-state`) acked (rewrote) files
+  // outside pending-gates/ instead of a pending gate.
+  if (typeof phase !== 'string' || phase.trim() === ''
+    || phase === '.' || phase === '..' || /[/\\\0]/.test(phase)) {
+    throw new Error(`Invalid phase ${JSON.stringify(phase)}: must be a single path segment`);
+  }
   const gateFile = resolve(resolvePendingGatesDir(projectRoot), `${phase}.json`);
   if (!existsSync(gateFile)) {
     throw new Error(`Pending gate not found: ${gateFile}`);
