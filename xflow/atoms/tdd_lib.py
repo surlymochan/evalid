@@ -242,7 +242,8 @@ class FileReadCache:
         return {"disk_reads": self.disk_reads, "cache_hits": self.cache_hits}
 
 
-def verify_hashes_by_stat(root: Path, hashes: dict, stats: dict | None) -> dict:
+def verify_hashes_by_stat(root: Path, hashes: dict, stats: dict | None,
+                          force_hash: bool = False) -> dict:
     """Check recorded sha256 hashes, re-reading only files whose stat moved.
 
     `stats` maps rel -> [size, mtime_ns, ino] recorded when the hash was
@@ -250,6 +251,14 @@ def verify_hashes_by_stat(root: Path, hashes: dict, stats: dict | None) -> dict:
     accepted without reading its bytes; anything else — missing anchor,
     stat mismatch, missing file — is re-read and hashed. Returns
     {"mismatched": [...], "reread": [...], "stat_checked": n}.
+
+    M22 slice 10 (#273): `force_hash` re-reads and re-hashes every
+    file even when the anchor matches (mode/symlink drift still
+    mismatches first). The anchor is a git-index-style heuristic: a
+    same-size rewrite with the nanosecond mtime restored
+    (os.utime(ns=...)) matches it exactly, so the J1 dedupe
+    attestation — which skips running the suite on this verdict —
+    must not rest on the heuristic.
     """
     mismatched: list[str] = []
     reread: list[str] = []
@@ -260,7 +269,7 @@ def verify_hashes_by_stat(root: Path, hashes: dict, stats: dict | None) -> dict:
         anchor = anchors.get(rel)
         if anchor is not None:
             current = stat_anchor(full)
-            if current is not None and list(current) == list(anchor):
+            if current is not None and list(current) == list(anchor) and not force_hash:
                 stat_checked += 1
                 continue
             # M22 slice 9 (#271): mode/symlink drift mismatches even
@@ -398,6 +407,13 @@ def changed_since(project_root: Path, ref: str) -> set[str]:
 
 
 IGNORED_ANCHOR_CAP = 5000
+# M22 slice 10 (#273): ignored entries carry a content hash, not
+# just a stat anchor — a same-size edit with the nanosecond mtime
+# restored matched the anchor exactly and deduped past a moved
+# tree. Hashing is byte-capped; overflow returns None (dedupe
+# cannot prove the tree) rather than hashing unbounded build
+# output on every J1 run.
+IGNORED_HASH_BYTE_CAP = 64 * 1024 * 1024
 
 
 def ignored_file_anchors(project_root: Path) -> dict | None:
@@ -422,7 +438,8 @@ def ignored_file_anchors(project_root: Path) -> dict | None:
     )
     if result.returncode != 0:
         return None
-    anchors: dict[str, list | None] = {}
+    anchors: dict[str, dict] = {}
+    hashed_bytes = 0
     for rel in result.stdout.decode("utf-8", errors="replace").split("\0"):
         if not rel:
             continue
@@ -432,7 +449,25 @@ def ignored_file_anchors(project_root: Path) -> dict | None:
             continue
         if len(anchors) >= IGNORED_ANCHOR_CAP:
             return None
-        anchors[rel] = stat_anchor(project_root / rel)
+        full = project_root / rel
+        anchor = stat_anchor(full)
+        digest = None
+        try:
+            if full.is_symlink():
+                # Broken or not, the link target itself is tree
+                # state; hash it alongside the target bytes below.
+                digest = sha256_bytes(b"symlink\0" + os.readlink(full).encode("utf-8", "surrogateescape"))
+            if full.is_file():
+                size = full.stat().st_size
+                hashed_bytes += size
+                if hashed_bytes > IGNORED_HASH_BYTE_CAP:
+                    return None
+                content_digest = sha256_bytes(full.read_bytes())
+                digest = content_digest if digest is None else sha256_bytes(
+                    f"{digest}\0{content_digest}".encode())
+        except OSError:
+            digest = None
+        anchors[rel] = {"anchor": anchor, "sha256": digest}
     return anchors
 
 

@@ -20,7 +20,10 @@ export const PHASE_COST_TOLERANCE_PCT = 5;
 const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'tokens_total', 'tokens'];
 const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens'];
 const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens'];
-const TURNS_KEYS = ['turns', 'turn_count', 'turnCount'];
+// M22 slice 10 (#273): num_turns is the Claude Agent SDK result
+// field; total_turns / turns_used / numTurns are the same report
+// under other SDK spellings. Missing them dropped the report.
+const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used'];
 const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens'];
 const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens'];
 
@@ -53,6 +56,13 @@ function pickTurnsValue(source, key) {
   if (!source || typeof source !== 'object') return null;
   const raw = source[key];
   if (raw === Infinity) return Number.MAX_SAFE_INTEGER;
+  // M22 slice 10 (#273): a BigInt report (99n) is a real count from
+  // a JS atom — typeof dropped it like a missing field.
+  if (typeof raw === 'bigint') {
+    return raw > 0n
+      ? Number(raw > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : raw)
+      : null;
+  }
   if (typeof raw === 'string'
     && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
     && Number(raw.trim()) === Infinity) {
@@ -87,9 +97,14 @@ export function extractTokenUsage(result) {
   if (!result || typeof result !== 'object') return null;
   // M22 slice 9 (#271): array containers flatten — a report shaped
   // [{turns: 99}] or usage: [{turns: 99}] lost its turns entirely.
-  const flatten = (value) => (Array.isArray(value)
-    ? value.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
-    : (value && typeof value === 'object' ? [value] : []));
+  // M22 slice 10 (#273): flatten recursively — usage: [[{turns}]]
+  // nested one level deeper dropped the report the same way.
+  const flatten = (value, depth = 0) => {
+    if (Array.isArray(value)) {
+      return depth >= 4 ? [] : value.flatMap((entry) => flatten(entry, depth + 1));
+    }
+    return value && typeof value === 'object' ? [value] : [];
+  };
   const containers = [
     ...flatten(result),
     ...flatten(result.usage),
@@ -100,12 +115,21 @@ export function extractTokenUsage(result) {
   // contribute turns only — token fields keep accounting semantics
   // on the usage-shaped containers above, so payload tokens under
   // data are never misread as usage, but a wrapped turns report
-  // still feeds the budget check.
-  const turnContainers = [
-    ...containers,
-    ...flatten(result.data),
-    ...flatten(result.result),
-  ];
+  // still feeds the budget check. M22 slice 10 (#273): the wrapper
+  // may itself wrap a usage container (data.usage.turns) — walk
+  // wrapper/usage nesting for turns, bounded, turns-only.
+  const turnContainers = [...containers];
+  const walkWrappers = (value, depth) => {
+    if (depth > 4) return;
+    for (const entry of flatten(value)) {
+      turnContainers.push(entry);
+      for (const key of ['data', 'result', 'usage', 'token_usage', 'metrics']) {
+        if (entry[key] && typeof entry[key] === 'object') walkWrappers(entry[key], depth + 1);
+      }
+    }
+  };
+  walkWrappers(result.data, 0);
+  walkWrappers(result.result, 0);
   // M22 slice 4 (#261): merge across containers, first non-null per
   // field. Returning the first container with any field let a stray
   // top-level { tokens: 1 } shadow usage.turns and evade the

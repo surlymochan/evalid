@@ -150,7 +150,11 @@ def green_proof_covers(project_root, change_id, command, proof):
         root = Path(project_root).resolve()
         scope = proof.get('snapshot_scope') or {}
         stats = scope.get('file_stats') if isinstance(scope, dict) else None
-        verdict = tdd_lib.verify_hashes_by_stat(root, proof['file_hashes'], stats)
+        # M22 slice 10 (#273): force the re-hash — the stat anchor
+        # alone is forgeable (same-size rewrite + ns mtime restore)
+        # and dedupe skips the suite on this verdict.
+        verdict = tdd_lib.verify_hashes_by_stat(
+            root, proof['file_hashes'], stats, force_hash=True)
         if verdict['mismatched']:
             return False
         sealed_head = proof.get('git_head')
