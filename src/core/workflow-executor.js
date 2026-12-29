@@ -103,6 +103,13 @@
  * merge token fields by max; format-char ids rejected; failing
  * atom/gate over-cap turns still log budget_exceeded; a thrown
  * JS/agent atom becomes a failed result carrying its usage.
+ * M22 slice 12 (#277): on_fail retry (schema-valid, unimplemented)
+ * no longer silently advances past a failed atom/gate/human gate;
+ * malformed ok forms (python "false", JS null/'False') fail the
+ * atom; JS array reports and thrown atoms carry token/cache
+ * fields; an explicit total below its components is floored;
+ * import-time throws convert like handler throws; gate results
+ * stringify safely (BigInt/circular).
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -124,6 +131,26 @@ function tail(value, maxChars = 4000) {
   const text = String(value);
   if (!text) return null;
   return text.length > maxChars ? text.slice(-maxChars) : text;
+}
+
+// M22 slice 12 (#277): one reading of a malformed `ok` verdict.
+// Slice 5 normalized JS 'false'/0; python {"ok":"false"} on a zero
+// exit, JS {ok:null} and {ok:'False'} still completed the phase.
+// An absent ok (undefined) is no verdict and passes, as before.
+export function isFailedOk(value) {
+  if (value === false || value === 0 || value === null) return true;
+  return typeof value === 'string' && ['false', '0'].includes(value.trim().toLowerCase());
+}
+
+// M22 slice 12 (#277): a gate result carrying a BigInt or circular
+// field crashed gate_failed handling on JSON.stringify before the
+// failure (and its phase-cost row) was recorded.
+function safeJson(value) {
+  try {
+    return JSON.stringify(value, (key, v) => (typeof v === 'bigint' ? `${v}n` : v));
+  } catch {
+    return String(value);
+  }
 }
 
 // Verification spine (M21 #246): these atoms' failures are never
@@ -264,11 +291,19 @@ export function normalizeAtomOutput(output) {
     }
   }
   if (Array.isArray(output)) {
-    const turns = extractTokenUsage(output)?.turns || 0;
+    // M22 slice 12 (#277): carry the full usage, not just turns —
+    // a JS array report's token fields were dropped while python
+    // candidates merge them (slice 11).
+    const usage = extractTokenUsage(output);
     return {
-      ok: !output.some((entry) => entry && typeof entry === 'object' && entry.ok === false),
+      ok: !output.some((entry) => entry && typeof entry === 'object' && isFailedOk(entry.ok)),
       value: output,
-      ...(turns > 0 ? { turns } : {}),
+      ...(usage?.turns ? { turns: usage.turns } : {}),
+      ...(usage?.total ? { total_tokens: usage.total } : {}),
+      ...(usage?.input ? { input_tokens: usage.input } : {}),
+      ...(usage?.output ? { output_tokens: usage.output } : {}),
+      ...(usage?.cache_read ? { cache_read_input_tokens: usage.cache_read } : {}),
+      ...(usage?.cache_write ? { cache_creation_input_tokens: usage.cache_write } : {}),
     };
   }
   return output && typeof output === 'object' ? output : { ok: true, value: output };
@@ -526,8 +561,10 @@ export class WorkflowExecutor {
       duration_ms: Math.max(0, Date.now() - startedAtMs),
       // M22 slice 4 (#261): turns-only reports (total 0) still
       // belong in the ledger — gating on total dropped their turns.
+      // M22 slice 12 (#277): any reported field belongs in the
+      // ledger — total/turns gating dropped input-only reports.
       tokens: this.runtime.currentPhaseTokens
-        && (this.runtime.currentPhaseTokens.total > 0 || this.runtime.currentPhaseTokens.turns > 0)
+        && Object.values(this.runtime.currentPhaseTokens).some((value) => value > 0)
         ? { ...this.runtime.currentPhaseTokens }
         : null,
     };
@@ -979,7 +1016,12 @@ export class WorkflowExecutor {
             const result = results[index];
             if (!result.ok) {
               console.error(`  ✗ Atom ${atomRef.id} failed`);
-              if (phase.gate?.on_fail === 'stop') {
+              // M22 slice 12 (#277): on_fail 'retry' is schema-valid
+              // but has no retry mechanism — it (and an absent
+              // on_fail) silently advanced past the failed atom.
+              // Only advance-with-warning advances; everything else
+              // stops, and resume is the retry.
+              if (phase.gate?.on_fail !== 'advance-with-warning') {
                 // M21 #246: budget-exceeded auto-advance never bypasses
                 // the verification spine (I6/J1/J6) or a human gate.
                 if (budgetExceeded && !isSpineAtom(atomRef.id) && phase.gate?.type !== 'human') {
@@ -1035,12 +1077,16 @@ export class WorkflowExecutor {
       });
       if (!gateResult.ok) {
         const onFail = phase.gate?.on_fail || 'stop';
-        if (onFail === 'stop' && budgetExceeded && phase.gate?.type !== 'human') {
+        // M22 slice 12 (#277): 'retry' (and any unrecognized value)
+        // is stop-like — it used to fall through both branches and
+        // advance past a failed gate, human gates included.
+        const stopLike = onFail !== 'advance-with-warning';
+        if (stopLike && budgetExceeded && phase.gate?.type !== 'human') {
           // M21 #246: turn budget exceeded — auto-advance with the
           // budget_exceeded event already logged, instead of another
           // stop/resume loop on the same gate. Human gates excluded.
-          console.warn(`  ⚠ budget_exceeded: gate soft-failed, auto-advancing phase "${phase.id}": ${JSON.stringify(gateResult)}`);
-        } else if (onFail === 'stop') {
+          console.warn(`  ⚠ budget_exceeded: gate soft-failed, auto-advancing phase "${phase.id}": ${safeJson(gateResult)}`);
+        } else if (stopLike) {
           // M22 slice 11 (#275): same hole on the gate path — a
           // failing gate atom's over-cap turns never reached the
           // second enforceReportedTurns below.
@@ -1049,10 +1095,10 @@ export class WorkflowExecutor {
             phaseStartedAtMs, alreadyChecked: turnsCheckedAt, logOnly: true,
           });
           this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
-          this.fail(phase, 'gate_failed', JSON.stringify(gateResult));
+          this.fail(phase, 'gate_failed', safeJson(gateResult));
           return;
         } else if (onFail === 'advance-with-warning') {
-          console.warn(`  ⚠ Gate soft-failed, advancing with warning: ${JSON.stringify(gateResult)}`);
+          console.warn(`  ⚠ Gate soft-failed, advancing with warning: ${safeJson(gateResult)}`);
         }
       } else {
         console.log(`  ✓ Gate: ${phase.gate?.type || 'skip'}`);
@@ -1273,7 +1319,7 @@ export class WorkflowExecutor {
             const noted = noteCandidate(entry);
             if (noted && !first) first = noted;
           }
-          if (candidate.some((entry) => entry && typeof entry === 'object' && entry.ok === false)) {
+          if (candidate.some((entry) => entry && typeof entry === 'object' && isFailedOk(entry.ok))) {
             return { ok: false };
           }
           return first;
@@ -1375,7 +1421,7 @@ export class WorkflowExecutor {
       // failure (parsed spread after ok), waving a failed atom or
       // gate through and dodging the retry entries the budget
       // counts. {"ok":false} on a zero exit still fails the atom.
-      const output = { ...parsed, ok: result.status === 0 && parsed.ok !== false };
+      const output = { ...parsed, ok: result.status === 0 && !isFailedOk(parsed.ok) };
       if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
         output.stdout_tail = stdout.trim().slice(-2000);
       }
@@ -1410,15 +1456,18 @@ export class WorkflowExecutor {
       if (def.requires_http && !this.httpAvailable()) {
         return { ok: false, error: `Atom ${atomRef.id} requires HTTP server (xflow serve)` };
       }
-      const mod = await import(pathToFileURL(modulePath).href);
-      const handler = mod[def.export || 'default'];
-      if (typeof handler !== 'function') {
-        return { ok: false, error: `Export "${def.export || 'default'}" not found in ${def.module}` };
-      }
       console.log(`     → js ${def.module}#${def.export || 'default'}`);
       const handlerInput = { ...this.input, ...withArgs };
       let output;
       try {
+        // M22 slice 12 (#277): import-time throws (and a missing
+        // export) convert like handler throws — they escaped run()
+        // raw, bypassing gate on_fail and the phase-cost row.
+        const mod = await import(pathToFileURL(modulePath).href);
+        const handler = mod[def.export || 'default'];
+        if (typeof handler !== 'function') {
+          throw new Error(`Export "${def.export || 'default'}" not found in ${def.module}`);
+        }
         output = await handler(handlerInput, {
           workflow: this.workflow,
           phase,
@@ -1437,7 +1486,7 @@ export class WorkflowExecutor {
       // used to read as truthy/falsy by accident, not by intent.
       const finalOutput = {
         ...normalized,
-        ok: normalized.ok !== false && normalized.ok !== 'false' && normalized.ok !== 0,
+        ok: !isFailedOk(normalized.ok),
       };
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
@@ -1455,10 +1504,12 @@ export class WorkflowExecutor {
       if (!existsSync(modPath)) {
         return { ok: false, error: `Module not found: ${modPath}` };
       }
-      const { default: handler } = await import(pathToFileURL(modPath).href);
       console.log(`     → agent_invoke ${def.module}`);
       let output;
       try {
+        // M22 slice 12 (#277): import-time throws convert like
+        // handler throws (see the js branch).
+        const { default: handler } = await import(pathToFileURL(modPath).href);
         output = await handler(withArgs, {
           workflow: this.workflow,
           phase,
@@ -1478,7 +1529,7 @@ export class WorkflowExecutor {
       // used to read as truthy/falsy by accident, not by intent.
       const finalOutput = {
         ...normalized,
-        ok: normalized.ok !== false && normalized.ok !== 'false' && normalized.ok !== 0,
+        ok: !isFailedOk(normalized.ok),
       };
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
@@ -2125,6 +2176,10 @@ export class WorkflowExecutor {
       ...(usage?.total ? { total_tokens: usage.total } : {}),
       ...(usage?.input ? { input_tokens: usage.input } : {}),
       ...(usage?.output ? { output_tokens: usage.output } : {}),
+      // M22 slice 12 (#277): cache fields too — the total kept
+      // them but the ledger row showed cache 0.
+      ...(usage?.cache_read ? { cache_read_input_tokens: usage.cache_read } : {}),
+      ...(usage?.cache_write ? { cache_creation_input_tokens: usage.cache_write } : {}),
     };
   }
 

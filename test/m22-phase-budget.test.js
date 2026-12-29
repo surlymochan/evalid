@@ -1805,3 +1805,125 @@ describe('M22 slice 11 audit fixes (#275)', () => {
     }
   });
 });
+
+describe('M22 slice 12 audit fixes (#277)', () => {
+  const phase12 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  async function run12(projectRoot, registry, phase) {
+    const changeId = 'chg-m22s12';
+    seedChange(projectRoot, changeId);
+    const ex = new WorkflowExecutor({
+      workflow: WORKFLOW, phases: [phase], registry, projectRoot, changeId,
+      input: { remote_available: true }, exitOnFailure: false,
+    });
+    return ex;
+  }
+
+  test('on_fail retry does not advance past a failed atom or human gate', async () => {
+    for (const phase of [
+      phase12({ gate: { type: 'deterministic', atom: 'I6a.tdd.run', on_fail: 'retry' } }),
+      phase12({ atoms: [], gate: { type: 'human', on_fail: 'retry' } }),
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s12-retry-'));
+      try {
+        const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+          `export default async function run() { return { ok: false, error: 'red' }; }`);
+        const ex = await run12(projectRoot, registry, phase);
+        await assert.rejects(() => ex.run(), /atom_failed|gate_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('malformed ok forms fail the atom (python "false", JS null/False)', async () => {
+    const cases = [
+      { body: `export default async function run() { return { ok: null, turns: 3 }; }` },
+      { body: `export default async function run() { return { ok: 'False', turns: 3 }; }` },
+    ];
+    for (const { body } of cases) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s12-ok-'));
+      try {
+        const ex = await run12(projectRoot, mockRegistry(projectRoot, 'I6a.tdd.run', body), phase12());
+        await assert.rejects(() => ex.run(), /atom_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s12-pyok-'));
+    try {
+      writeFileSync(resolve(projectRoot, 'pyatom.py'),
+        'import json\nprint(json.dumps({"ok": "false", "turns": 3}))', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      const ex = await run12(projectRoot, registry, phase12());
+      await assert.rejects(() => ex.run(), /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('ledger: total floored at components, bare Infinity/BigInt read', () => {
+    assert.equal(extractTokenUsage({ total_tokens: 1, input_tokens: 999999, output_tokens: 888888 }).total, 1888887);
+    assert.equal(extractTokenUsage({ total_tokens: 0, input_tokens: 999999 }).total, 999999);
+    assert.ok(extractTokenUsage({ input: Infinity }).input > 0);
+    assert.equal(extractTokenUsage({ output: 999999n }).output, 999999);
+    // Control: a real total above input+output (cache separate) stands.
+    assert.equal(extractTokenUsage({ total_tokens: 1000, input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 850 }).total, 1000);
+  });
+
+  test('JS array report and thrown atom carry token/cache fields', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s12-arr-'));
+    try {
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return [{ ok: true, turns: 3, total_tokens: 999999, cache_read_input_tokens: 777 }]; }`);
+      const ex = await run12(projectRoot, registry, phase12());
+      await ex.run();
+      const tokens = ex.runtime.phaseCosts.at(-1).tokens;
+      assert.equal(tokens.total, 999999);
+      assert.equal(tokens.cache_read, 777);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+    const root2 = mkdtempSync(join(tmpdir(), 'evalid-m22s12-throw-'));
+    try {
+      const registry = mockRegistry(root2, 'I6a.tdd.run',
+        `export default async function run() {
+           const e = new Error('sdk exploded');
+           e.usage = { turns: 3, input_tokens: 10, cache_read_input_tokens: 777777, cache_creation_input_tokens: 555 };
+           throw e;
+         }`);
+      const ex = await run12(root2, registry, phase12());
+      await assert.rejects(() => ex.run(), /atom_failed/);
+      const tokens = ex.runtime.phaseCosts.at(-1).tokens;
+      assert.equal(tokens.cache_read, 777777);
+      assert.equal(tokens.cache_write, 555);
+    } finally {
+      rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  test('import-time throw converts; gate BigInt result records gate_failed', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s12-import-'));
+    try {
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run', `throw new Error('top-level boom');`);
+      const ex = await run12(projectRoot, registry, phase12());
+      await assert.rejects(() => ex.run(), /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+    const root2 = mkdtempSync(join(tmpdir(), 'evalid-m22s12-bigint-'));
+    try {
+      const registry = mockRegistry(root2, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false, total_tokens: 99n, turns: 3 }; }`);
+      const ex = await run12(root2, registry,
+        phase12({ atoms: [], gate: { type: 'deterministic', atom: 'I6a.tdd.run', on_fail: 'stop' } }));
+      await assert.rejects(() => ex.run(), /gate_failed/);
+    } finally {
+      rmSync(root2, { recursive: true, force: true });
+    }
+  });
+});
