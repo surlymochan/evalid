@@ -51,6 +51,12 @@ export function ackPendingGate(projectRoot = process.cwd(), phase, options = {})
   if (!pending) {
     throw new Error(`Pending gate is invalid JSON: ${gateFile}`);
   }
+  // M22 slice 13 (#279): a gate file naming another phase (copied
+  // across phases) must not be acked as this phase's approval.
+  if (pending.phase && pending.phase !== phase) {
+    throw new Error(
+      `Pending gate phase mismatch: ${gateFile} names phase ${JSON.stringify(pending.phase)}, not ${JSON.stringify(phase)}`);
+  }
 
   mkdirSync(resolvePendingGatesDir(projectRoot), { recursive: true });
   const approved = {

@@ -110,6 +110,15 @@
  * fields; an explicit total below its components is floored;
  * import-time throws convert like handler throws; gate results
  * stringify safely (BigInt/circular).
+ * M22 slice 13 (#279): verdict synonyms without ok (passed /
+ * success / all_passed false, status/verdict fail) fail the atom
+ * (explicit ok still wins); remaining malformed ok forms
+ * ('no'/'off'/'fail', 0n, []/{}) fail; LangChain/Gemini usage
+ * containers and meta/response/stats turns wrappers read;
+ * throwing getters convert to atom_failed; python stderr JSON
+ * reports merge turns/tokens; a stale rerun request fails loud
+ * instead of completing a phase with zero atoms; a human-gate
+ * approval naming another phase does not wave through.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -139,7 +148,50 @@ function tail(value, maxChars = 4000) {
 // An absent ok (undefined) is no verdict and passes, as before.
 export function isFailedOk(value) {
   if (value === false || value === 0 || value === null) return true;
-  return typeof value === 'string' && ['false', '0'].includes(value.trim().toLowerCase());
+  // M22 slice 13 (#279): the remaining malformed ok forms —
+  // 'no'/'off'/'fail' strings, BigInt zero, and non-verdict
+  // array/object values — read as truthy and completed the phase.
+  if (typeof value === 'bigint') return value <= 0n;
+  if (value !== undefined && typeof value === 'object') return true;
+  return typeof value === 'string'
+    && ['false', '0', 'no', 'off', 'fail', 'failed', 'error'].includes(value.trim().toLowerCase());
+}
+
+// M22 slice 13 (#279): a JS atom result field read must not throw
+// out of run() — a throwing getter is a malformed result.
+export function readResultField(result, key) {
+  try { return result?.[key]; } catch { return undefined; }
+}
+
+// M22 slice 13 (#279): verdict synonyms with no `ok` field at all
+// ({passed:false}, {success:false}, {all_passed:false},
+// {status:'failed'}, {verdict:'fail'}) completed the phase on a
+// zero exit. Only consulted when ok is absent — an explicit
+// ok:true still wins (i6a red phase reports passed:false with
+// expectation met).
+export function verdictSynonymFailed(result) {
+  if (!result || typeof result !== 'object') return false;
+  for (const key of ['passed', 'success', 'all_passed']) {
+    const value = readResultField(result, key);
+    if (value !== undefined && isFailedOk(value)) return true;
+  }
+  for (const key of ['status', 'verdict']) {
+    const raw = readResultField(result, key);
+    const value = raw && typeof raw === 'object' ? readResultField(raw, 'status') : raw;
+    if (typeof value === 'string'
+      && ['fail', 'failed', 'failure', 'error', 'rejected', 'reject', 'blocked'].includes(value.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The one ok reading for JS/agent atom results: explicit ok
+// decides; absent ok falls to the verdict synonyms.
+export function atomResultOk(result) {
+  const ok = readResultField(result, 'ok');
+  if (ok !== undefined) return !isFailedOk(ok);
+  return !verdictSynonymFailed(result);
 }
 
 // M22 slice 12 (#277): a gate result carrying a BigInt or circular
@@ -296,7 +348,9 @@ export function normalizeAtomOutput(output) {
     // candidates merge them (slice 11).
     const usage = extractTokenUsage(output);
     return {
-      ok: !output.some((entry) => entry && typeof entry === 'object' && isFailedOk(entry.ok)),
+      ok: !output.some((entry) => entry && typeof entry === 'object'
+        && (isFailedOk(readResultField(entry, 'ok'))
+          || (readResultField(entry, 'ok') === undefined && verdictSynonymFailed(entry)))),
       value: output,
       ...(usage?.turns ? { turns: usage.turns } : {}),
       ...(usage?.total ? { total_tokens: usage.total } : {}),
@@ -692,6 +746,29 @@ export class WorkflowExecutor {
     const state = this.loadState();
     let startIdx = 0;
     const rerunRequest = state.rerun && typeof state.rerun === 'object' ? state.rerun : null;
+    // M22 slice 13 (#279): rerun preparation clears the integrity
+    // stamp, so a workflow edit after prep had no guard — a rerun
+    // atom removed from its phase filtered to zero atoms and the
+    // phase completed without running anything, and an unknown
+    // rerun phase silently re-ran from phase 1. A stale rerun
+    // request fails loud; re-prepare it against the current
+    // workflow.
+    if (state.rerun !== undefined && state.rerun !== null) {
+      const rerunPhase = rerunRequest?.phase_id
+        ? this.phases.find((phase) => phase.id === rerunRequest.phase_id)
+        : null;
+      if (!rerunPhase) {
+        this.fail(null, 'rerun_phase_not_found',
+          `rerun request names phase ${JSON.stringify(rerunRequest?.phase_id ?? null)}, `
+          + 'which is not in this workflow; re-prepare the rerun');
+      }
+      if (rerunRequest.atom_id
+        && !(rerunPhase.atoms || []).some((atomRef) => atomRef.id === rerunRequest.atom_id)) {
+        this.fail(rerunPhase, 'rerun_atom_not_found',
+          `rerun request names atom ${JSON.stringify(rerunRequest.atom_id)}, `
+          + `which is not in phase "${rerunPhase.id}"; re-prepare the rerun`);
+      }
+    }
     this.ensureNotAborted();
 
     await this.logExecutionEvent('workflow_started', {
@@ -1283,11 +1360,18 @@ export class WorkflowExecutor {
       if (this.changeId) args.push('--change-id', this.changeId);
 
       console.log(`     → python3 ${def.script} ${args.slice(0, 4).join(' ')}${args.length > 4 ? ' ...' : ''}`);
+      // M22 slice 13 (#279): stderr is piped (and passed through
+      // below) so a JSON report logged only to stderr still feeds
+      // the turns/token merge; maxBuffer raised so a chatty atom
+      // is not failed by the pipe that replaced inherit.
       const result = spawnSync('python3', [scriptPath, ...args], {
-        stdio: ['inherit', 'pipe', 'inherit'],
+        stdio: ['inherit', 'pipe', 'pipe'],
         encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
       });
       const stdout = result.stdout || '';
+      const stderr = result.stderr || '';
+      if (stderr) process.stderr.write(stderr);
       // M22 slice 5 (#263): atoms that print log lines before their
       // JSON report used to lose the report entirely (whole-stdout
       // JSON.parse failed), silently dropping reported turns from
@@ -1319,7 +1403,8 @@ export class WorkflowExecutor {
             const noted = noteCandidate(entry);
             if (noted && !first) first = noted;
           }
-          if (candidate.some((entry) => entry && typeof entry === 'object' && isFailedOk(entry.ok))) {
+          if (candidate.some((entry) => entry && typeof entry === 'object'
+            && (isFailedOk(entry.ok) || (entry.ok === undefined && verdictSynonymFailed(entry))))) {
             return { ok: false };
           }
           return first;
@@ -1381,6 +1466,37 @@ export class WorkflowExecutor {
           }
         }
       }
+      // M22 slice 13 (#279): stderr JSON candidates merge turns/
+      // tokens by max like stdout candidates, but never claim
+      // `parsed` — a stderr log line must not decide ok, only
+      // accounting. Whole-text, per-line and brace-block forms,
+      // same shapes as the stdout scan.
+      if (stderr.trim()) {
+        let stderrParsed = false;
+        try {
+          noteCandidate(JSON.parse(stderr.trim()));
+          stderrParsed = true;
+        } catch { /* scan lines/blocks below */ }
+        if (!stderrParsed) {
+          const lines = stderr.trim().split('\n');
+          const floor = Math.max(0, lines.length - 5000);
+          for (let i = lines.length - 1; i >= floor; i -= 1) {
+            try { noteCandidate(JSON.parse(lines[i].trim())); } catch { /* keep scanning */ }
+          }
+          let attempts = 0;
+          outerStderr: for (let start = lines.length - 1; start >= floor; start -= 1) {
+            if (!lines[start].trim().startsWith('{')) continue;
+            for (let end = lines.length - 1; end >= start; end -= 1) {
+              if (!lines[end].trim().endsWith('}')) continue;
+              attempts += 1;
+              if (attempts > 2000) break outerStderr;
+              try {
+                if (noteCandidate(JSON.parse(lines.slice(start, end + 1).join('\n')))) break outerStderr;
+              } catch { /* not a JSON block; keep scanning */ }
+            }
+          }
+        }
+      }
       // Turns merge by max across candidates on every parse path
       // (whole-stdout array form included, slice 9 #271).
       const reportedTurns = maxCandidateTurns();
@@ -1421,7 +1537,7 @@ export class WorkflowExecutor {
       // failure (parsed spread after ok), waving a failed atom or
       // gate through and dodging the retry entries the budget
       // counts. {"ok":false} on a zero exit still fails the atom.
-      const output = { ...parsed, ok: result.status === 0 && !isFailedOk(parsed.ok) };
+      const output = { ...parsed, ok: result.status === 0 && atomResultOk(parsed) };
       if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
         output.stdout_tail = stdout.trim().slice(-2000);
       }
@@ -1480,14 +1596,19 @@ export class WorkflowExecutor {
       } catch (error) {
         output = this.thrownAtomOutput(error);
       }
-      const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
       // used to read as truthy/falsy by accident, not by intent.
-      const finalOutput = {
-        ...normalized,
-        ok: !isFailedOk(normalized.ok),
-      };
+      // M22 slice 13 (#279): a throwing getter anywhere on the
+      // result (spread reads every key) converts to a failed atom
+      // instead of escaping run() past on_fail and the cost row.
+      let finalOutput;
+      try {
+        const normalized = normalizeAtomOutput(output);
+        finalOutput = { ...normalized, ok: atomResultOk(normalized) };
+      } catch (error) {
+        finalOutput = { ok: false, error: `malformed atom result: ${error?.message || error}` };
+      }
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
         ...logBase,
@@ -1523,14 +1644,19 @@ export class WorkflowExecutor {
       } catch (error) {
         output = this.thrownAtomOutput(error);
       }
-      const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
       // used to read as truthy/falsy by accident, not by intent.
-      const finalOutput = {
-        ...normalized,
-        ok: !isFailedOk(normalized.ok),
-      };
+      // M22 slice 13 (#279): a throwing getter anywhere on the
+      // result (spread reads every key) converts to a failed atom
+      // instead of escaping run() past on_fail and the cost row.
+      let finalOutput;
+      try {
+        const normalized = normalizeAtomOutput(output);
+        finalOutput = { ...normalized, ok: atomResultOk(normalized) };
+      } catch (error) {
+        finalOutput = { ok: false, error: `malformed atom result: ${error?.message || error}` };
+      }
       this.captureAtomResult(atomRef.id, finalOutput);
       await this.logAtomRun({
         ...logBase,
@@ -1681,7 +1807,12 @@ export class WorkflowExecutor {
             // phase only and approvals are never consumed, so a
             // previous change's approval used to wave the next
             // change's human gate straight through.
+            // M22 slice 13 (#279): an approval naming another
+            // phase (gate file copied across phases) is not this
+            // phase's approval — slice 4 scoped approvals to their
+            // change, this scopes them to their phase too.
             if (pending.status === 'approved'
+              && (!pending.phase || pending.phase === phase.id)
               && (!this.changeId || sameChangeId(pending.change_id, this.changeId))) {
               console.log(`  ✓ Human gate approved: ${phase.id}`);
               return { ok: true, verdict: 'approved', gate_file: gateFile };
@@ -2171,7 +2302,7 @@ export class WorkflowExecutor {
       : null;
     return {
       ok: false,
-      error: error?.message || String(error),
+      error: readResultField(error, 'message') || String(error),
       ...(usage?.turns ? { turns: usage.turns } : {}),
       ...(usage?.total ? { total_tokens: usage.total } : {}),
       ...(usage?.input ? { input_tokens: usage.input } : {}),
@@ -2189,9 +2320,17 @@ export class WorkflowExecutor {
     if (this.runtime.currentPhaseTokens) {
       addTokenUsage(this.runtime.currentPhaseTokens, extractTokenUsage(result));
     }
-    this.runtime.missionId = result.mission?.mission_id || result.mission_id || result.binding?.mission_id || this.runtime.missionId;
-    this.runtime.phaseRunId = result.phase_run?.phase_run_id || result.phase_run_id || this.runtime.phaseRunId;
-    this.runtime.phaseRunSessionId = result.session?.session_id || result.phase_run_session?.session_id || this.runtime.phaseRunSessionId;
+    // M22 slice 13 (#279): safe reads — a throwing mission/session
+    // getter must not escape capture after the atom already ran.
+    this.runtime.missionId = readResultField(readResultField(result, 'mission'), 'mission_id')
+      || readResultField(result, 'mission_id')
+      || readResultField(readResultField(result, 'binding'), 'mission_id')
+      || this.runtime.missionId;
+    this.runtime.phaseRunId = readResultField(readResultField(result, 'phase_run'), 'phase_run_id')
+      || readResultField(result, 'phase_run_id') || this.runtime.phaseRunId;
+    this.runtime.phaseRunSessionId = readResultField(readResultField(result, 'session'), 'session_id')
+      || readResultField(readResultField(result, 'phase_run_session'), 'session_id')
+      || this.runtime.phaseRunSessionId;
   }
 
   resolveArtifactPath(pathTemplate) {

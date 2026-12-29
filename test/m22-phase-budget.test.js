@@ -1927,3 +1927,158 @@ describe('M22 slice 12 audit fixes (#277)', () => {
     }
   });
 });
+
+describe('M22 slice 13 audit fixes (#279)', () => {
+  const phase13 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make13(projectRoot, registry, phase, input = {}) {
+    const changeId = 'chg-m22s13';
+    seedChange(projectRoot, changeId);
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: [phase], registry, projectRoot, changeId,
+      input: { remote_available: true, ...input }, exitOnFailure: false,
+    });
+  }
+  async function expectAtomFailed(body) {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s13-'));
+    try {
+      const ex = make13(projectRoot, mockRegistry(projectRoot, 'I6a.tdd.run', body), phase13());
+      await assert.rejects(() => ex.run(), /atom_failed/);
+      return ex;
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  }
+
+  test('verdict synonyms without ok fail the atom; explicit ok:true wins', async () => {
+    for (const ret of [
+      `{ passed: false, turns: 3 }`,
+      `{ success: false, turns: 3 }`,
+      `{ all_passed: false, turns: 3 }`,
+      `{ status: 'failed', turns: 3 }`,
+      `{ verdict: 'fail', turns: 3 }`,
+      `[{ passed: false, turns: 3 }]`,
+    ]) {
+      await expectAtomFailed(`export default async function run() { return ${ret}; }`);
+    }
+    // Control: i6a red-phase shape — explicit ok:true with
+    // passed:false is expectation-met, not a failure.
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s13-ctl-'));
+    try {
+      const ex = make13(projectRoot, mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true, passed: false, turns: 3 }; }`), phase13());
+      await ex.run();
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+    // Python twin: zero exit, no ok, passed:false.
+    const root2 = mkdtempSync(join(tmpdir(), 'evalid-m22s13-py-'));
+    try {
+      writeFileSync(resolve(root2, 'pyatom.py'),
+        'import json\nprint(json.dumps({"passed": False, "turns": 3}))', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(root2, 'pyatom.py') } } };
+      const ex = make13(root2, registry, phase13());
+      await assert.rejects(() => ex.run(), /atom_failed/);
+    } finally {
+      rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  test('remaining malformed ok forms fail the atom', async () => {
+    for (const ret of [`{ ok: 'no' }`, `{ ok: 'off' }`, `{ ok: 'fail' }`, `{ ok: 0n }`, `{ ok: [] }`, `{ ok: {} }`]) {
+      await expectAtomFailed(`export default async function run() { return ${ret}; }`);
+    }
+  });
+
+  test('LangChain/Gemini usage shapes and wrapper turns are read', () => {
+    assert.equal(extractTokenUsage({ usage_metadata: { input_tokens: 999, output_tokens: 888, total_tokens: 1887 } }).total, 1887);
+    assert.equal(extractTokenUsage({ tokenUsage: { inputTokens: 999, outputTokens: 888 } }).input, 999);
+    const gemini = extractTokenUsage({ usageMetadata: { promptTokenCount: 999, candidatesTokenCount: 888, totalTokenCount: 1887, cachedContentTokenCount: 777 } });
+    assert.equal(gemini.input, 999);
+    assert.equal(gemini.output, 888);
+    assert.equal(gemini.total, 1887);
+    assert.equal(gemini.cache_read, 777);
+    for (const key of ['meta', 'metadata', 'response', 'stats']) {
+      assert.equal(extractTokenUsage({ [key]: { turns: 99 } }).turns, 99, key);
+    }
+  });
+
+  test('throwing getters convert to atom_failed with a cost row', async () => {
+    const ex = await expectAtomFailed(
+      `export default async function run() {
+         const r = { ok: true };
+         Object.defineProperty(r, 'turns', { enumerable: true, get() { throw new Error('turns getter'); } });
+         return r;
+       }`);
+    assert.equal(ex.runtime.phaseCosts.at(-1).status, 'failed');
+    await expectAtomFailed(
+      `export default async function run() {
+         const r = {};
+         Object.defineProperty(r, 'ok', { enumerable: true, get() { throw new Error('ok getter'); } });
+         return r;
+       }`);
+  });
+
+  test('python stderr JSON report feeds turns/tokens', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s13-stderr-'));
+    try {
+      writeFileSync(resolve(projectRoot, 'pyatom.py'), [
+        'import json, sys',
+        'print(json.dumps({"turns": 99, "total_tokens": 123456}), file=sys.stderr)',
+        'print(json.dumps({"ok": True}))',
+      ].join('\n'), 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      const ex = make13(projectRoot, registry, phase13({ turn_budget: 6 }));
+      await assert.rejects(() => ex.run(), /phase_budget_exceeded/);
+      assert.equal(ex.runtime.phaseCosts.at(-1).tokens.total, 123456);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('stale rerun request fails loud instead of zero-atom completion', async () => {
+    for (const rerun of [
+      { phase_id: 'execute', atom_id: 'GONE.atom' },
+      { phase_id: 'gone-phase', atom_id: null },
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s13-rerun-'));
+      try {
+        const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+          `export default async function run() { return { ok: true }; }`);
+        const ex = make13(projectRoot, registry, phase13());
+        mkdirSync(resolve(projectRoot, '.as-xflow'), { recursive: true });
+        writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'), JSON.stringify({
+          workflow: WORKFLOW.name, change_id: 'chg-m22s13',
+          completed_phases: [], last_completed_phase: null, rerun,
+        }), 'utf8');
+        await assert.rejects(() => ex.run(), /rerun/);
+        assert.equal(readLog(projectRoot).filter((e) => e.kind === 'atom_run').length, 0);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('human-gate approval naming another phase does not wave through', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s13-gate-'));
+    try {
+      const gateDir = resolve(projectRoot, '.as-xflow', 'pending-gates');
+      mkdirSync(gateDir, { recursive: true });
+      writeFileSync(resolve(gateDir, 'execute.json'), JSON.stringify({
+        phase: 'plan', change_id: 'chg-m22s13', status: 'approved',
+      }), 'utf8');
+      assert.throws(() => ackPendingGate(projectRoot, 'execute'), /phase/);
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true }; }`);
+      const ex = make13(projectRoot, registry,
+        phase13({ atoms: [], gate: { type: 'human', on_fail: 'stop' } }));
+      await assert.rejects(() => ex.run(), /gate_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
