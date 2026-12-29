@@ -69,6 +69,16 @@ function pickTurnsValue(source, key) {
 function pickBareNumber(source, key) {
   if (!source || typeof source !== 'object') return null;
   const value = source[key];
+  // M22 slice 12 (#277): the bare agent-stream shape gets the same
+  // Infinity/BigInt reading as the suffixed fields (slice 11) —
+  // `input: Infinity` / `output: 999999n` were dropped entirely.
+  // Strings stay rejected (payload text, see above).
+  if (value === Infinity) return Number.MAX_SAFE_INTEGER;
+  if (typeof value === 'bigint') {
+    return value > 0n
+      ? Number(value > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : value)
+      : null;
+  }
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
@@ -165,10 +175,22 @@ export function extractTokenUsage(result) {
   if (total === null && (input !== null || output !== null || cacheRead !== null || cacheWrite !== null)) {
     total = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0);
   }
+  // M22 slice 12 (#277): an explicit total smaller than its own
+  // components is a malformed report shadowing the ledger the same
+  // way slice 11's stray fields did — {total_tokens: 1,
+  // input_tokens: 999999} recorded total 1, and total 0 dropped
+  // the tokens from the phase-cost row entirely. The floor is
+  // max(input+output, cache_read+cache_write): under both the
+  // Anthropic caliber (cache separate) and the OpenAI caliber
+  // (cache a subset of input) a real total is never below it.
+  if (total !== null) {
+    const floor = Math.max((input || 0) + (output || 0), (cacheRead || 0) + (cacheWrite || 0));
+    if (floor > total) total = floor;
+  }
   // M22 slice 3 (#259): turns alone is a usable report — an atom
   // that reports only { turns } must still feed the phase-budget
   // check, not be dropped for lack of token counts.
-  if (total !== null || input !== null || output !== null || turns !== null) {
+  if (total !== null || input !== null || output !== null || cacheRead !== null || cacheWrite !== null || turns !== null) {
     return {
       input: input || 0,
       output: output || 0,
@@ -241,7 +263,10 @@ export function buildPhaseCostReport({ phases = [], wallClockMs = null, toleranc
   );
   // M22 slice 4 (#261): a turns-only report is still accounting
   // evidence; gating on total > 0 dropped it from the report/ledger.
-  const anyTokens = entries.some((entry) => entry.tokens && (entry.tokens.total > 0 || entry.tokens.turns > 0));
+  // M22 slice 12 (#277): any reported field is accounting evidence
+  // — gating on total/turns dropped input-only reports.
+  const anyTokens = entries.some((entry) => entry.tokens
+    && Object.values(entry.tokens).some((value) => value > 0));
 
   return {
     workflow_run_id: workflowRunId || null,
