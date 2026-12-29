@@ -1673,3 +1673,135 @@ describe('M22 slice 10 audit (#273)', () => {
     }), false);
   });
 });
+
+describe('M22 slice 11 audit fixes (#275)', () => {
+  test('token fields merge by max; BigInt/Infinity token reports read', () => {
+    assert.equal(extractTokenUsage({ total_tokens: 1, usage: { total_tokens: 999999 } }).total, 999999);
+    assert.equal(extractTokenUsage({ input: 5, usage: { input_tokens: 999999 } }).input, 999999);
+    assert.equal(extractTokenUsage({ cache_read: 1, usage: { cache_read_input_tokens: 999999 } }).cache_read, 999999);
+    const big = extractTokenUsage({ usage: { total_tokens: 999999n, input_tokens: 888888n } });
+    assert.equal(big.total, 999999);
+    assert.equal(big.input, 888888);
+    assert.equal(extractTokenUsage({ usage: { total_tokens: Infinity } }).total, Number.MAX_SAFE_INTEGER);
+    // Control: consistent report unchanged.
+    assert.deepEqual(extractTokenUsage({ usage: { input_tokens: 60, output_tokens: 40, total_tokens: 100 } }),
+      { input: 60, output: 40, cache_read: 0, cache_write: 0, turns: 0, total: 100 });
+  });
+
+  test('format-char phase/change ids are rejected loud', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s11-id-'));
+    try {
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true }; }`);
+      const mkPhase = (id) => [{
+        id, label: 'x', required: true, atoms: [{ id: 'I6a.tdd.run' }],
+        gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      for (const bad of ['execute\u200b', 'exe\u00adcute', 'execute\u202e', '\ufeffexecute']) {
+        assert.throws(() => new WorkflowExecutor({
+          workflow: WORKFLOW, phases: mkPhase(bad), registry, projectRoot,
+          changeId: 'chg-m22s11', input: { remote_available: true }, exitOnFailure: false,
+        }), /invalid phase id|path segment/);
+      }
+      assert.throws(() => new WorkflowExecutor({
+        workflow: WORKFLOW, phases: mkPhase('execute'), registry, projectRoot,
+        changeId: 'chg\u200b-1', input: { remote_available: true }, exitOnFailure: false,
+      }), /invalid change_id/);
+      // Control: plain ids construct fine.
+      assert.ok(new WorkflowExecutor({
+        workflow: WORKFLOW, phases: mkPhase('execute'), registry, projectRoot,
+        changeId: 'chg-m22s11', input: { remote_available: true }, exitOnFailure: false,
+      }));
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('failing atom over reported-turns cap still logs budget_exceeded', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s11-failturns-'));
+    try {
+      const changeId = 'chg-m22s11-failturns';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false, turns: 99, error: 'red' }; }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 10, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      const ex = new WorkflowExecutor({
+        workflow: WORKFLOW, phases, registry, projectRoot, changeId,
+        input: { remote_available: true }, exitOnFailure: false,
+      });
+      await assert.rejects(() => ex.run(), /atom_failed/);
+      const exceeded = readLog(projectRoot)
+        .filter((e) => e.kind === 'budget_exceeded' && e.source === 'atom_reported_turns');
+      assert.equal(exceeded.length, 1);
+      assert.equal(exceeded[0].reported_turns, 99);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('thrown JS atom becomes a failed result carrying its usage', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s11-throw-'));
+    try {
+      const changeId = 'chg-m22s11-throw';
+      seedChange(projectRoot, changeId);
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() {
+           const e = new Error('sdk exploded');
+           e.usage = { turns: 99, total_tokens: 5000 };
+           throw e;
+         }`);
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 10, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      const ex = new WorkflowExecutor({
+        workflow: WORKFLOW, phases, registry, projectRoot, changeId,
+        input: { remote_available: true }, exitOnFailure: false,
+      });
+      // Converted to atom_failed, not the raw throw.
+      await assert.rejects(() => ex.run(), /atom_failed/);
+      const exceeded = readLog(projectRoot)
+        .filter((e) => e.kind === 'budget_exceeded' && e.source === 'atom_reported_turns');
+      assert.equal(exceeded.length, 1);
+      assert.equal(exceeded[0].reported_turns, 99);
+      assert.equal(ex.runtime.phaseCosts.at(-1).tokens.total, 5000);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('python token report is not shadowed by a trailing heartbeat', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s11-py-'));
+    try {
+      const changeId = 'chg-m22s11-py';
+      seedChange(projectRoot, changeId);
+      writeFileSync(resolve(projectRoot, 'pyatom.py'), [
+        'import json',
+        'print(json.dumps({"ok": True, "turns": 3, "total_tokens": 999999, "input_tokens": 888888}))',
+        'print(json.dumps({"ok": True, "heartbeat": True}))',
+      ].join('\n'), 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+      const phases = [{
+        id: 'execute', label: 'execute', required: true,
+        turn_budget: 10, budget_action: 'fail_loud',
+        atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+      }];
+      const ex = new WorkflowExecutor({
+        workflow: WORKFLOW, phases, registry, projectRoot, changeId,
+        input: { remote_available: true }, exitOnFailure: false,
+      });
+      await ex.run();
+      const tokens = ex.runtime.phaseCosts.at(-1).tokens;
+      assert.equal(tokens.total, 999999);
+      assert.equal(tokens.input, 888888);
+      assert.equal(tokens.turns, 3);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
