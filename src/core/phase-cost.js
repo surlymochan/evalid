@@ -27,48 +27,39 @@ const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns',
 const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens'];
 const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens'];
 
-function pickNumber(source, keys) {
-  if (!source || typeof source !== 'object') return null;
-  for (const key of keys) {
-    const raw = source[key];
-    // M22 slice 4 (#261): only real numbers and plain numeric strings
-    // count. Number() coercion turned '' into 0, true into 1 and [99]
-    // into 99 — malformed reports must be ignored, not reinterpreted.
-    // M22 slice 9 (#271): sign/exponent numeric strings ("+99",
-    // "1e2") are plain numeric reports too — dropping them evaded
-    // the reported-turns cap exactly like a missing field.
-    const value = typeof raw === 'number'
-      ? raw
-      : (typeof raw === 'string'
-        && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
-        ? Number(raw.trim()) : NaN);
-    if (Number.isFinite(value) && value >= 0) return value;
-  }
-  return null;
-}
-
-// M22 slice 9 (#271): turns is the budget-checked field, so a
-// non-finite report (JS Infinity, JSON 1e400, "1e400") must read as
-// huge, not as absent — dropping it evaded the reported-turns cap
-// with a value that is unambiguously over any cap. Capped at
+// M22 slice 4 (#261): only real numbers and plain numeric strings
+// count. Number() coercion turned '' into 0, true into 1 and [99]
+// into 99 — malformed reports must be ignored, not reinterpreted.
+// M22 slice 9 (#271): sign/exponent numeric strings ("+99", "1e2")
+// are plain numeric reports too — dropping them evaded the
+// reported-turns cap exactly like a missing field. A non-finite
+// report (JS Infinity, JSON 1e400, "1e400") reads as huge, not as
+// absent — it is unambiguously over any cap. Capped at
 // MAX_SAFE_INTEGER so the ledger stays JSON-representable.
-function pickTurnsValue(source, key) {
+// M22 slice 10 (#273): a BigInt report (99n) is a real count from
+// a JS atom — typeof dropped it like a missing field.
+// M22 slice 11 (#275): the BigInt/Infinity readings applied to
+// turns only; token fields dropped the same reports entirely.
+function pickValue(source, key) {
   if (!source || typeof source !== 'object') return null;
   const raw = source[key];
   if (raw === Infinity) return Number.MAX_SAFE_INTEGER;
-  // M22 slice 10 (#273): a BigInt report (99n) is a real count from
-  // a JS atom — typeof dropped it like a missing field.
   if (typeof raw === 'bigint') {
     return raw > 0n
       ? Number(raw > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : raw)
       : null;
   }
-  if (typeof raw === 'string'
-    && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
-    && Number(raw.trim()) === Infinity) {
-    return Number.MAX_SAFE_INTEGER;
-  }
-  return pickNumber(source, [key]);
+  const value = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string'
+      && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
+      ? Number(raw.trim()) : NaN);
+  if (value === Infinity) return Number.MAX_SAFE_INTEGER;
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function pickTurnsValue(source, key) {
+  return pickValue(source, key);
 }
 
 // Bare `input` / `output` are the normalized agent-stream usage shape
@@ -130,17 +121,28 @@ export function extractTokenUsage(result) {
   };
   walkWrappers(result.data, 0);
   walkWrappers(result.result, 0);
-  // M22 slice 4 (#261): merge across containers, first non-null per
-  // field. Returning the first container with any field let a stray
-  // top-level { tokens: 1 } shadow usage.turns and evade the
-  // phase-budget check.
+  // M22 slice 4 (#261): merge across containers. Returning the
+  // first container with any field let a stray top-level
+  // { tokens: 1 } shadow usage.turns and evade the phase-budget
+  // check. M22 slice 11 (#275): first-non-null per field still let
+  // a stray { total_tokens: 1 } / bare { input: 5 } shadow the
+  // real usage.* report in the ledger — token fields take the max
+  // across containers and aliases, the same fail-safe reading
+  // turns got in slice 7. Divergent duplicates are a malformed
+  // report; the larger value is the honest ledger entry.
   const pickAcross = (keys, bareKey = null) => {
+    let best = null;
     for (const container of containers) {
-      const value = pickNumber(container, keys)
-        ?? (bareKey ? pickBareNumber(container, bareKey) : null);
-      if (value !== null) return value;
+      for (const key of keys) {
+        const value = pickValue(container, key);
+        if (value !== null && (best === null || value > best)) best = value;
+      }
+      if (bareKey) {
+        const value = pickBareNumber(container, bareKey);
+        if (value !== null && (best === null || value > best)) best = value;
+      }
     }
-    return null;
+    return best;
   };
   const input = pickAcross(INPUT_KEYS, 'input');
   const output = pickAcross(OUTPUT_KEYS, 'output');

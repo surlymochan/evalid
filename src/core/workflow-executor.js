@@ -98,6 +98,11 @@
  * folding; Windows-alias id forms rejected; a v2 execution-policy
  * digest covers atom/gate `with` args and agent config; J1 dedupe
  * re-hashes sealed/ignored files instead of trusting stat anchors.
+ * M22 slice 11 (#275): token fields merge by max like turns (no
+ * stray-field shadowing, BigInt/Infinity read); python candidates
+ * merge token fields by max; format-char ids rejected; failing
+ * atom/gate over-cap turns still log budget_exceeded; a thrown
+ * JS/agent atom becomes a failed result carrying its usage.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -980,6 +985,14 @@ export class WorkflowExecutor {
                 if (budgetExceeded && !isSpineAtom(atomRef.id) && phase.gate?.type !== 'human') {
                   console.warn(`  ⚠ budget_exceeded: advancing past failed atom ${atomRef.id} in phase "${phase.id}"`);
                 } else {
+                  // M22 slice 11 (#275): a failing atom that
+                  // reported turns over cap returned here before
+                  // enforceReportedTurns ever ran — the over-cap
+                  // report left no budget_exceeded record.
+                  await this.enforceReportedTurns({
+                    phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
+                    phaseStartedAtMs, logOnly: true,
+                  });
                   this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
                   this.fail(phase, 'atom_failed', atomRef.id);
                   return;
@@ -1028,6 +1041,13 @@ export class WorkflowExecutor {
           // stop/resume loop on the same gate. Human gates excluded.
           console.warn(`  ⚠ budget_exceeded: gate soft-failed, auto-advancing phase "${phase.id}": ${JSON.stringify(gateResult)}`);
         } else if (onFail === 'stop') {
+          // M22 slice 11 (#275): same hole on the gate path — a
+          // failing gate atom's over-cap turns never reached the
+          // second enforceReportedTurns below.
+          await this.enforceReportedTurns({
+            phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
+            phaseStartedAtMs, alreadyChecked: turnsCheckedAt, logOnly: true,
+          });
           this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
           this.fail(phase, 'gate_failed', JSON.stringify(gateResult));
           return;
@@ -1321,6 +1341,28 @@ export class WorkflowExecutor {
       if (reportedTurns > (extractTokenUsage(parsed)?.turns || 0)) {
         parsed = { ...parsed, turns: reportedTurns };
       }
+      // M22 slice 11 (#275): token fields merge by max across
+      // candidates too — a trailing heartbeat JSON claimed
+      // `parsed` and the real token report recorded as 0 while
+      // its turns (merged above) survived.
+      const mergedUsage = {};
+      for (const candidate of turnCandidates) {
+        const usage = extractTokenUsage(candidate);
+        if (!usage) continue;
+        for (const field of ['input', 'output', 'cache_read', 'cache_write', 'total']) {
+          if (usage[field] > (mergedUsage[field] || 0)) mergedUsage[field] = usage[field];
+        }
+      }
+      if (Object.keys(mergedUsage).length > 0) {
+        parsed = {
+          ...parsed,
+          ...(mergedUsage.input ? { input_tokens: mergedUsage.input } : {}),
+          ...(mergedUsage.output ? { output_tokens: mergedUsage.output } : {}),
+          ...(mergedUsage.cache_read ? { cache_read_input_tokens: mergedUsage.cache_read } : {}),
+          ...(mergedUsage.cache_write ? { cache_creation_input_tokens: mergedUsage.cache_write } : {}),
+          ...(mergedUsage.total ? { total_tokens: mergedUsage.total } : {}),
+        };
+      }
       if (stdout.trim()) console.log(`     ← ${stdout.trim().slice(0, 120)}`);
       // M20 slice 1 (#236): a failing gate atom's stdout carries the
       // [FAIL] check lines the driver needs to act; truncating to 120
@@ -1375,15 +1417,20 @@ export class WorkflowExecutor {
       }
       console.log(`     → js ${def.module}#${def.export || 'default'}`);
       const handlerInput = { ...this.input, ...withArgs };
-      const output = await handler(handlerInput, {
-        workflow: this.workflow,
-        phase,
-        registry: this.registry,
-        projectRoot: this.projectRoot,
-        changeId: this.changeId,
-        input: this.input,
-        runtime: this.runtime,
-      });
+      let output;
+      try {
+        output = await handler(handlerInput, {
+          workflow: this.workflow,
+          phase,
+          registry: this.registry,
+          projectRoot: this.projectRoot,
+          changeId: this.changeId,
+          input: this.input,
+          runtime: this.runtime,
+        });
+      } catch (error) {
+        output = this.thrownAtomOutput(error);
+      }
       const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
@@ -1410,16 +1457,21 @@ export class WorkflowExecutor {
       }
       const { default: handler } = await import(pathToFileURL(modPath).href);
       console.log(`     → agent_invoke ${def.module}`);
-      const output = await handler(withArgs, {
-        workflow: this.workflow,
-        phase,
-        registry: this.registry,
-        projectRoot: this.projectRoot,
-        changeId: this.changeId,
-        input: this.input,
-        runtime: this.runtime,
-        atomDef: { id: atomRef.id, ...def },
-      });
+      let output;
+      try {
+        output = await handler(withArgs, {
+          workflow: this.workflow,
+          phase,
+          registry: this.registry,
+          projectRoot: this.projectRoot,
+          changeId: this.changeId,
+          input: this.input,
+          runtime: this.runtime,
+          atomDef: { id: atomRef.id, ...def },
+        });
+      } catch (error) {
+        output = this.thrownAtomOutput(error);
+      }
       const normalized = normalizeAtomOutput(output);
       // M22 slice 5 (#263): normalize ok to a real boolean — a
       // malformed ok: 'false' / 0 spread after the computed value
@@ -1477,7 +1529,7 @@ export class WorkflowExecutor {
   // when one does. fail_loud phases stop; auto_advance phases only
   // log. Returns the turns value now checked, so a second call after
   // the gate only re-fires when the gate atom added turns (#261).
-  async enforceReportedTurns({ phase, phaseIndex, turnBudget, budgetAction, phaseAttempt, phaseStartedAtMs, alreadyChecked = 0 }) {
+  async enforceReportedTurns({ phase, phaseIndex, turnBudget, budgetAction, phaseAttempt, phaseStartedAtMs, alreadyChecked = 0, logOnly = false }) {
     const reportedTurns = this.runtime.currentPhaseTokens?.turns || 0;
     if (!turnBudget || reportedTurns <= turnBudget || reportedTurns <= alreadyChecked) {
       return Math.max(alreadyChecked, reportedTurns);
@@ -1498,7 +1550,11 @@ export class WorkflowExecutor {
       mission_id: this.runtime.missionId || null,
       workflow_integrity_digest: this.workflowManifest.digest,
     });
-    if (budgetAction === 'fail_loud') {
+    // M22 slice 11 (#275): logOnly is for the atom_failed /
+    // gate_failed return paths — the phase is already stopping,
+    // but the over-cap report must still land on the record
+    // instead of vanishing with the failure.
+    if (budgetAction === 'fail_loud' && !logOnly) {
       this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
       this.fail(
         phase,
@@ -2049,6 +2105,27 @@ export class WorkflowExecutor {
         rejectBatch(error);
       }
     });
+  }
+
+  // M22 slice 11 (#275): a JS/agent_invoke atom that threw escaped
+  // run() entirely — no capture, no phase-cost row, gate on_fail
+  // semantics bypassed, and any usage the SDK attached to the
+  // error (error.usage / error.turns) never reached the budget
+  // check or the ledger. Convert the throw into a failed atom
+  // result carrying that usage; cancellation still propagates.
+  thrownAtomOutput(error) {
+    if (error?.name === 'AbortError' || this.abortSignal?.aborted) throw error;
+    const usage = (error && typeof error === 'object')
+      ? extractTokenUsage(error)
+      : null;
+    return {
+      ok: false,
+      error: error?.message || String(error),
+      ...(usage?.turns ? { turns: usage.turns } : {}),
+      ...(usage?.total ? { total_tokens: usage.total } : {}),
+      ...(usage?.input ? { input_tokens: usage.input } : {}),
+      ...(usage?.output ? { output_tokens: usage.output } : {}),
+    };
   }
 
   captureAtomResult(atomId, result) {
