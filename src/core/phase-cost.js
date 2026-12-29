@@ -17,14 +17,17 @@
 
 export const PHASE_COST_TOLERANCE_PCT = 5;
 
-const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'tokens_total', 'tokens'];
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens'];
+// M22 slice 13 (#279): Gemini usageMetadata field spellings
+// (promptTokenCount / candidatesTokenCount / totalTokenCount /
+// cachedContentTokenCount) dropped like a missing report.
+const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'tokens_total', 'tokens', 'totalTokenCount'];
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount'];
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount'];
 // M22 slice 10 (#273): num_turns is the Claude Agent SDK result
 // field; total_turns / turns_used / numTurns are the same report
 // under other SDK spellings. Missing them dropped the report.
 const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used'];
-const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens'];
+const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount'];
 const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens'];
 
 // M22 slice 4 (#261): only real numbers and plain numeric strings
@@ -42,7 +45,11 @@ const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'ca
 // turns only; token fields dropped the same reports entirely.
 function pickValue(source, key) {
   if (!source || typeof source !== 'object') return null;
-  const raw = source[key];
+  // M22 slice 13 (#279): a throwing getter on a JS atom result
+  // escaped extractTokenUsage and run() raw — read defensively,
+  // an unreadable field is absent, never a crash.
+  let raw;
+  try { raw = source[key]; } catch { return null; }
   if (raw === Infinity) return Number.MAX_SAFE_INTEGER;
   if (typeof raw === 'bigint') {
     return raw > 0n
@@ -68,7 +75,8 @@ function pickTurnsValue(source, key) {
 // a result like { output: "42" } is never misread as token usage.
 function pickBareNumber(source, key) {
   if (!source || typeof source !== 'object') return null;
-  const value = source[key];
+  let value;
+  try { value = source[key]; } catch { return null; }
   // M22 slice 12 (#277): the bare agent-stream shape gets the same
   // Infinity/BigInt reading as the suffixed fields (slice 11) —
   // `input: Infinity` / `output: 999999n` were dropped entirely.
@@ -106,11 +114,20 @@ export function extractTokenUsage(result) {
     }
     return value && typeof value === 'object' ? [value] : [];
   };
+  const safeField = (obj, key) => {
+    try { return obj?.[key]; } catch { return undefined; }
+  };
+  // M22 slice 13 (#279): LangChain usage_metadata, Gemini
+  // usageMetadata and tokenUsage containers dropped their whole
+  // report — same container-alias hole as slice 10's turns keys.
   const containers = [
     ...flatten(result),
-    ...flatten(result.usage),
-    ...flatten(result.token_usage),
-    ...flatten(result.metrics),
+    ...flatten(safeField(result, 'usage')),
+    ...flatten(safeField(result, 'token_usage')),
+    ...flatten(safeField(result, 'usage_metadata')),
+    ...flatten(safeField(result, 'usageMetadata')),
+    ...flatten(safeField(result, 'tokenUsage')),
+    ...flatten(safeField(result, 'metrics')),
   ];
   // M22 slice 9 (#271): generic wrapper containers (data / result)
   // contribute turns only — token fields keep accounting semantics
@@ -124,13 +141,17 @@ export function extractTokenUsage(result) {
     if (depth > 4) return;
     for (const entry of flatten(value)) {
       turnContainers.push(entry);
-      for (const key of ['data', 'result', 'usage', 'token_usage', 'metrics']) {
-        if (entry[key] && typeof entry[key] === 'object') walkWrappers(entry[key], depth + 1);
+      for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats']) {
+        const nested = safeField(entry, key);
+        if (nested && typeof nested === 'object') walkWrappers(nested, depth + 1);
       }
     }
   };
-  walkWrappers(result.data, 0);
-  walkWrappers(result.result, 0);
+  // M22 slice 13 (#279): meta / metadata / response / stats
+  // wrappers hid turns the same way data/result did (slice 9).
+  for (const key of ['data', 'result', 'meta', 'metadata', 'response', 'stats']) {
+    walkWrappers(safeField(result, key), 0);
+  }
   // M22 slice 4 (#261): merge across containers. Returning the
   // first container with any field let a stray top-level
   // { tokens: 1 } shadow usage.turns and evade the phase-budget
