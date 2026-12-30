@@ -549,10 +549,61 @@ function shouldRetry(result) {
   return result.code !== 0;
 }
 
+// M22 slice 15 (#283): the CLI usage report never left the raw
+// stdout string — claude stream-json result lines carry num_turns
+// + usage + total_cost_usd, codex turn.completed carries usage,
+// and retries stripped earlier attempts entirely. The heavy-path
+// atom that actually burns turns reported nothing to the phase
+// budget or the phase-cost ledger. Parse it here, sum across
+// attempts (a retry burns turns too), and surface it top-level
+// where extractTokenUsage / enforceReportedTurns read it.
+function extractCliUsage(stdout) {
+  const usage = {
+    turns: 0, input_tokens: 0, output_tokens: 0,
+    cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+    total_cost_usd: 0,
+  };
+  const num = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+  for (const line of String(stdout || '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let payload;
+    try { payload = JSON.parse(trimmed); } catch { continue; }
+    if (!payload || typeof payload !== 'object') continue;
+    if (payload.type === 'result') {
+      usage.turns += num(payload.num_turns);
+      usage.total_cost_usd += num(payload.total_cost_usd);
+      const u = payload.usage || {};
+      usage.input_tokens += num(u.input_tokens);
+      usage.output_tokens += num(u.output_tokens);
+      usage.cache_read_input_tokens += num(u.cache_read_input_tokens);
+      usage.cache_creation_input_tokens += num(u.cache_creation_input_tokens);
+    } else if (payload.type === 'turn.completed') {
+      usage.turns += 1;
+      const u = payload.usage || {};
+      usage.input_tokens += num(u.input_tokens);
+      usage.output_tokens += num(u.output_tokens);
+      usage.cache_read_input_tokens += num(u.cached_input_tokens);
+    }
+  }
+  return usage;
+}
+
 function finalizeAttemptSeries(label, attempts) {
   const last = attempts[attempts.length - 1] || {};
   const succeeded = last.code === 0 && !last.timedOut;
   const retriesUsed = Math.max(0, attempts.length - 1);
+  const attemptUsage = attempts.map((attempt) => extractCliUsage(attempt.stdout));
+  const totalUsage = attemptUsage.reduce((acc, usage) => {
+    for (const key of Object.keys(acc)) acc[key] += usage[key] || 0;
+    return acc;
+  }, {
+    turns: 0, input_tokens: 0, output_tokens: 0,
+    cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+    total_cost_usd: 0,
+  });
+  const usageFields = Object.fromEntries(
+    Object.entries(totalUsage).filter(([, value]) => value > 0));
   return {
     ok: succeeded,
     status: succeeded ? `${label}_completed` : (last.timedOut ? `${label}_timed_out` : `${label}_failed`),
@@ -561,11 +612,12 @@ function finalizeAttemptSeries(label, attempts) {
     stdout: last.stdout || '',
     stderr: last.stderr || '',
     artifact: last.artifact || null,
+    ...usageFields,
     timed_out: last.timedOut === true,
     force_killed: last.forceKilled === true,
     attempts: attempts.length,
     retries_used: retriesUsed,
-    attempt_results: attempts.map(({ attempt, code, signal, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered }) => ({
+    attempt_results: attempts.map(({ attempt, code, signal, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered }, index) => ({
       attempt,
       code,
       signal: signal || null,
@@ -574,6 +626,8 @@ function finalizeAttemptSeries(label, attempts) {
       timed_out_recovered: timedOutRecovered === true,
       early_artifact_exit: earlyArtifactExit === true,
       artifact_recovered: artifactRecovered === true,
+      ...Object.fromEntries(
+        Object.entries(attemptUsage[index]).filter(([, value]) => value > 0)),
     })),
     timed_out_recovered: last.timedOutRecovered === true,
     early_artifact_exit: last.earlyArtifactExit === true,

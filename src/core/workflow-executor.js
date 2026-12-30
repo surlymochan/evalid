@@ -129,9 +129,18 @@
  * no longer default-passes garbage artifacts; the resume
  * position cross-checks the status mirror; a skip-filtered rerun
  * target fails loud; precondition predicates all implemented.
+ * M22 slice 15 (#283): agent_invoke CLI usage (claude num_turns /
+ * codex turn.completed, summed across retries) reaches the budget
+ * and ledger; a python pretty report before a JSON heartbeat keeps
+ * its turns; wrapper verdicts and llm-judge failure fields are
+ * read; verdict residuals round 3 and bare scalar failure returns
+ * fail; usage aliases/containers round 3, finite-huge capping,
+ * prototype-getter and thrown-cause usage; the resume clamp no
+ * longer needs mirror phase_attempts; artifact evidence symlinks
+ * must resolve inside the project.
  */
 
-import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
 import { resolve, dirname, relative, isAbsolute, sep } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -185,8 +194,16 @@ export function isFailedOk(value) {
   // completed the phase.
   if (typeof value === 'number') return !(value > 0);
   if (typeof value === 'symbol' || typeof value === 'function') return true;
-  return typeof value === 'string'
-    && ['false', '0', 'no', 'off', 'fail', 'failed', 'error'].includes(value.trim().toLowerCase());
+  if (typeof value !== 'string') return false;
+  const text = value.trim().toLowerCase();
+  // M22 slice 15 (#283): ok:'failure'/'rejected'/'0.0'/'-1' passed
+  // while the same words/numbers failed as status/number forms.
+  if (/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(text)) {
+    return !(Number(text) > 0);
+  }
+  return ['false', '0', 'no', 'off', 'fail', 'failed', 'failure', 'error',
+    'rejected', 'reject', 'blocked', 'timeout', 'timed_out', 'cancelled',
+    'canceled', 'aborted', 'incomplete', 'denied'].includes(text);
 }
 
 // M22 slice 13 (#279): a JS atom result field read must not throw
@@ -211,23 +228,47 @@ export function verdictSynonymFailed(result) {
   // {failed:true}, {timed_out:true}, {exit_code:1}, a non-empty
   // error string or errors list, all with no ok, completed the
   // phase on a zero exit. Still only consulted when ok is absent.
-  for (const key of ['failed', 'failure', 'timed_out', 'timeout', 'cancelled', 'canceled', 'aborted']) {
-    if (readResultField(result, key) === true) return true;
+  // M22 slice 15 (#283): truthy spellings of the boolean synonyms
+  // ({failed:'true'}, {timed_out:1}), the Claude SDK is_error flag,
+  // string/BigInt exit codes, agent-invoke's own code/signal fields,
+  // OpenAI-shaped error objects and a bare errors string all passed.
+  for (const key of ['failed', 'failure', 'timed_out', 'timeout', 'cancelled', 'canceled', 'aborted', 'is_error']) {
+    const value = readResultField(result, key);
+    if (value === true || value === 1
+      || (typeof value === 'string' && ['true', 'yes'].includes(value.trim().toLowerCase()))) {
+      return true;
+    }
   }
-  for (const key of ['exit_code', 'exitCode', 'returncode', 'return_code']) {
+  for (const key of ['exit_code', 'exitCode', 'returncode', 'return_code', 'code']) {
     const value = readResultField(result, key);
     if (typeof value === 'number' && value !== 0) return true;
+    if (typeof value === 'bigint' && value !== 0n) return true;
+    if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())
+      && Number(value.trim()) !== 0) return true;
   }
+  const signal = readResultField(result, 'signal');
+  if (typeof signal === 'string' && signal.trim()) return true;
+  const subtype = readResultField(result, 'subtype');
+  if (typeof subtype === 'string' && subtype.trim().toLowerCase().startsWith('error')) return true;
   const error = readResultField(result, 'error');
   if (typeof error === 'string' && error.trim()) return true;
+  if (error && typeof error === 'object') {
+    const message = readResultField(error, 'message');
+    if (typeof message === 'string' && message.trim()) return true;
+  }
   const errors = readResultField(result, 'errors');
   if (Array.isArray(errors) && errors.length > 0) return true;
+  if (typeof errors === 'string' && errors.trim()) return true;
   for (const key of ['status', 'verdict', 'state', 'outcome']) {
     const raw = readResultField(result, key);
     const value = raw && typeof raw === 'object' ? readResultField(raw, 'status') : raw;
+    // M22 slice 15 (#283): {status:false}/{verdict:0} and the
+    // human-gate state words reported by an atom passed.
+    if (value === false || value === 0) return true;
     if (typeof value === 'string'
-      && ['fail', 'failed', 'failure', 'error', 'rejected', 'reject', 'blocked',
-        'timeout', 'timed_out', 'cancelled', 'canceled', 'aborted', 'incomplete']
+      && ['fail', 'failed', 'failure', 'error', 'errored', 'rejected', 'reject', 'blocked',
+        'timeout', 'timed_out', 'cancelled', 'canceled', 'aborted', 'incomplete',
+        'denied', 'needs_human', 'pending_human', 'pending']
         .includes(value.trim().toLowerCase())) {
       return true;
     }
@@ -237,10 +278,24 @@ export function verdictSynonymFailed(result) {
 
 // The one ok reading for JS/agent atom results: explicit ok
 // decides; absent ok falls to the verdict synonyms.
-export function atomResultOk(result) {
+export function atomResultOk(result, depth = 0) {
   const ok = readResultField(result, 'ok');
   if (ok !== undefined) return !isFailedOk(ok);
-  return !verdictSynonymFailed(result);
+  if (verdictSynonymFailed(result)) return false;
+  // M22 slice 15 (#283): wrapper turns were wired in slices 9-14
+  // but wrapper verdicts were not — {data:{ok:false}} completed
+  // the phase under cap. Same wrapper set as the turns walk; an
+  // explicit top-level ok above still wins.
+  if (depth < 4 && result && typeof result === 'object') {
+    for (const key of ['data', 'result', 'meta', 'metadata', 'response',
+      'stats', 'payload', 'body', 'output']) {
+      const nested = readResultField(result, key);
+      if (nested && typeof nested === 'object' && !atomResultOk(nested, depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // M22 slice 12 (#277): a gate result carrying a BigInt or circular
@@ -376,20 +431,34 @@ export function sameChangeId(a, b) {
 // turns never reached the budget check — same array-form hole as
 // the python stdout path. Normalize arrays explicitly: any
 // ok:false element fails, turns carry over for enforcement.
-export function normalizeAtomOutput(output) {
+export function normalizeAtomOutput(output, depth = 0) {
   // M22 slice 10 (#273): a JS/agent atom returning its report as a
   // JSON string ('{"ok":true,"turns":99}') wrapped as {value: ...}
   // and its turns never reached the budget check. Parse one level
   // of JSON object/array string; plain text stays a value.
+  // M22 slice 15 (#283): double-encoded JSON strings and bare
+  // scalar failure returns (false / 0 / 'false' / an Error) passed
+  // as success — the scalar itself is the verdict.
   if (typeof output === 'string') {
     const trimmed = output.trim();
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
-      || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    if (depth < 4 && ((trimmed.startsWith('{') && trimmed.endsWith('}'))
+      || (trimmed.startsWith('[') && trimmed.endsWith(']'))
+      || (trimmed.startsWith('"') && trimmed.endsWith('"')))) {
       try {
         const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === 'object') return normalizeAtomOutput(parsed);
+        if (parsed && typeof parsed === 'object') return normalizeAtomOutput(parsed, depth + 1);
+        if (typeof parsed === 'string' && parsed !== output) {
+          return normalizeAtomOutput(parsed, depth + 1);
+        }
       } catch { /* plain text value */ }
     }
+    if (isFailedOk(output)) return { ok: false, value: output };
+  }
+  if (output instanceof Error) {
+    return { ok: false, error: output.message || String(output) };
+  }
+  if (output === false || output === 0 || output === null) {
+    return { ok: false, value: output };
   }
   if (Array.isArray(output)) {
     // M22 slice 12 (#277): carry the full usage, not just turns —
@@ -400,7 +469,7 @@ export function normalizeAtomOutput(output) {
     // JSON-string elements — [[{ok:false}]] and ['{"ok":false}']
     // passed while the python candidate scan already recursed.
     const entryFailed = (entry, depth = 0) => {
-      if (depth > 4) return false;
+      if (depth > 8) return false;
       if (typeof entry === 'string') {
         const trimmed = entry.trim();
         if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
@@ -425,7 +494,24 @@ export function normalizeAtomOutput(output) {
       ...(usage?.cache_write ? { cache_creation_input_tokens: usage.cache_write } : {}),
     };
   }
-  return output && typeof output === 'object' ? output : { ok: true, value: output };
+  if (output && typeof output === 'object') {
+    // M22 slice 15 (#283): prototype/non-enumerable getter usage
+    // (class-instance SDK results) was lost when the caller spread
+    // the result — capture read the copy, not the original. Merge
+    // the extracted usage as own fields so it survives the spread.
+    const usage = extractTokenUsage(output);
+    if (!usage) return output;
+    return {
+      ...output,
+      ...(usage.turns ? { turns: Math.max(usage.turns, extractTokenUsage({ turns: readResultField(output, 'turns') })?.turns || 0) } : {}),
+      ...(usage.total ? { total_tokens: usage.total } : {}),
+      ...(usage.input ? { input_tokens: usage.input } : {}),
+      ...(usage.output ? { output_tokens: usage.output } : {}),
+      ...(usage.cache_read ? { cache_read_input_tokens: usage.cache_read } : {}),
+      ...(usage.cache_write ? { cache_creation_input_tokens: usage.cache_write } : {}),
+    };
+  }
+  return { ok: true, value: output };
 }
 
 /**
@@ -1476,7 +1562,17 @@ export class WorkflowExecutor {
       // through. The first object element claims `parsed` (an
       // ok:false element fails the atom, fail-safe); turns merge
       // by max across every candidate below.
-      const noteCandidate = (candidate) => {
+      const noteCandidate = (candidate, scalarVerdict = false) => {
+        // M22 slice 15 (#283): a python atom printing a bare scalar
+        // (json.dumps(False) / 0) on a zero exit completed the
+        // phase — whole-stdout scalars are the verdict. Log-line
+        // scalars never claim this (scalarVerdict only from the
+        // whole-stdout parse, propagated through arrays).
+        if (scalarVerdict && (typeof candidate === 'boolean'
+          || typeof candidate === 'number' || candidate === null)) {
+          return { ok: candidate === true
+            || (typeof candidate === 'number' && candidate > 0) };
+        }
         // M22 slice 10 (#273): double-encoded JSON stdout
         // ("{\"ok\":true,\"turns\":99}") parsed to a string and
         // dropped its turns while the exit code waved it through.
@@ -1491,7 +1587,7 @@ export class WorkflowExecutor {
         if (Array.isArray(candidate)) {
           let first = null;
           for (const entry of candidate) {
-            const noted = noteCandidate(entry);
+            const noted = noteCandidate(entry, scalarVerdict);
             if (noted && !first) first = noted;
           }
           if (candidate.some((entry) => entry && typeof entry === 'object'
@@ -1510,7 +1606,7 @@ export class WorkflowExecutor {
         ...turnCandidates.map((c) => extractTokenUsage(c)?.turns || 0));
       try {
         const whole = parseJsonLoose(stdout.trim());
-        const noted = noteCandidate(whole);
+        const noted = noteCandidate(whole, true);
         if (noted) parsed = (whole && typeof whole === 'object' && !Array.isArray(whole)) ? whole : noted;
       } catch {
         const lines = stdout.trim().split('\n');
@@ -1537,11 +1633,18 @@ export class WorkflowExecutor {
         // the report past the old 500-line floor — and the scan also
         // runs when a trailing JSON line already claimed `parsed`
         // but no candidate reported turns yet.
-        if (Object.keys(parsed).length === 0 || maxCandidateTurns() === 0) {
+        {
+          // M22 slice 15 (#283): a pretty-printed report followed
+          // by a single-line JSON heartbeat lost its turns — the
+          // scan stopped at the first block from the tail (the
+          // heartbeat) and the maxCandidateTurns gate skipped the
+          // scan entirely when the heartbeat reported turns:3.
+          // Collect the first parseable block per start line;
+          // turns/tokens merge by max across all candidates.
           let attempts = 0;
           outer: for (let start = lines.length - 1; start >= floor; start -= 1) {
             if (!lines[start].trim().startsWith('{')) continue;
-            for (let end = lines.length - 1; end >= start; end -= 1) {
+            for (let end = start; end < lines.length; end += 1) {
               if (!lines[end].trim().endsWith('}')) continue;
               attempts += 1;
               if (attempts > 2000) break outer;
@@ -1550,7 +1653,7 @@ export class WorkflowExecutor {
                   parseJsonLoose(lines.slice(start, end + 1).join('\n')));
                 if (candidate) {
                   if (Object.keys(parsed).length === 0) parsed = candidate;
-                  break outer;
+                  break;
                 }
               } catch { /* not a JSON block; keep scanning */ }
             }
@@ -1574,15 +1677,18 @@ export class WorkflowExecutor {
           for (let i = lines.length - 1; i >= floor; i -= 1) {
             try { noteCandidate(parseJsonLoose(lines[i].trim())); } catch { /* keep scanning */ }
           }
+          // M22 slice 15 (#283): same collect-all scan as stdout —
+          // a pretty stderr report before a heartbeat line was
+          // shadowed the same way.
           let attempts = 0;
           outerStderr: for (let start = lines.length - 1; start >= floor; start -= 1) {
             if (!lines[start].trim().startsWith('{')) continue;
-            for (let end = lines.length - 1; end >= start; end -= 1) {
+            for (let end = start; end < lines.length; end += 1) {
               if (!lines[end].trim().endsWith('}')) continue;
               attempts += 1;
               if (attempts > 2000) break outerStderr;
               try {
-                if (noteCandidate(parseJsonLoose(lines.slice(start, end + 1).join('\n')))) break outerStderr;
+                if (noteCandidate(parseJsonLoose(lines.slice(start, end + 1).join('\n')))) break;
               } catch { /* not a JSON block; keep scanning */ }
             }
           }
@@ -1696,7 +1802,11 @@ export class WorkflowExecutor {
       let finalOutput;
       try {
         const normalized = normalizeAtomOutput(output);
-        finalOutput = { ...normalized, ok: atomResultOk(normalized) };
+        // M22 slice 15 (#283): decide ok from the spread copy —
+        // a stateful ok getter read false in the spread and true
+        // in atomResultOk, completing the phase.
+        const copy = { ...normalized };
+        finalOutput = { ...copy, ok: atomResultOk(copy) };
       } catch (error) {
         finalOutput = { ok: false, error: `malformed atom result: ${error?.message || error}` };
       }
@@ -1744,7 +1854,11 @@ export class WorkflowExecutor {
       let finalOutput;
       try {
         const normalized = normalizeAtomOutput(output);
-        finalOutput = { ...normalized, ok: atomResultOk(normalized) };
+        // M22 slice 15 (#283): decide ok from the spread copy —
+        // a stateful ok getter read false in the spread and true
+        // in atomResultOk, completing the phase.
+        const copy = { ...normalized };
+        finalOutput = { ...copy, ok: atomResultOk(copy) };
       } catch (error) {
         finalOutput = { ok: false, error: `malformed atom result: ${error?.message || error}` };
       }
@@ -2093,8 +2207,11 @@ export class WorkflowExecutor {
           // legitimately leave the state one phase ahead; more
           // than that is not a crash, clamp to the mirror.
           const status = this.readChangeStatus();
-          if (status && (!status.change_id || sameChangeId(status.change_id, this.changeId))
-            && status.phase_attempts && typeof status.phase_attempts === 'object') {
+          // M22 slice 15 (#283): requiring mirror phase_attempts
+          // disabled the clamp entirely when that one field was
+          // deleted from status.json — the same one-field edit
+          // the clamp exists to catch.
+          if (status && (!status.change_id || sameChangeId(status.change_id, this.changeId))) {
             const order = this.phases.map((phase) => phase.id);
             const stateIdx = order.indexOf(parsed.last_completed_phase);
             const mirrorIdx = order.indexOf(status.last_completed_phase);
@@ -2424,9 +2541,30 @@ export class WorkflowExecutor {
     // aborted) escaped run() raw past on_fail and the cost row,
     // and a throwing name getter crashed the conversion itself.
     if (this.abortSignal?.aborted) throw error;
-    const usage = (error && typeof error === 'object')
-      ? extractTokenUsage(error)
-      : null;
+    // M22 slice 15 (#283): usage on the standard Error.cause chain
+    // or inside a thrown JSON string never reached the budget.
+    let usage = null;
+    const mergeUsage = (candidate) => {
+      const found = candidate ? extractTokenUsage(candidate) : null;
+      if (!found) return;
+      usage = usage || { input: 0, output: 0, cache_read: 0, cache_write: 0, turns: 0, total: 0 };
+      for (const field of Object.keys(usage)) {
+        usage[field] = Math.max(usage[field], found[field] || 0);
+      }
+    };
+    if (error && typeof error === 'object') {
+      mergeUsage(error);
+      let cause = readResultField(error, 'cause');
+      for (let depth = 0; depth < 4 && cause && typeof cause === 'object'; depth += 1) {
+        mergeUsage(cause);
+        cause = readResultField(cause, 'cause');
+      }
+    } else if (typeof error === 'string') {
+      const trimmed = error.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try { mergeUsage(JSON.parse(trimmed)); } catch { /* plain message */ }
+      }
+    }
     return {
       ok: false,
       error: readResultField(error, 'message') || String(error),
@@ -2472,8 +2610,19 @@ export class WorkflowExecutor {
   // ${input.*} value carrying ../) passed artifact-verify on any
   // existing system file.
   artifactInsideProject(artPath) {
-    const rel = relative(resolve(this.projectRoot), artPath);
-    return rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel);
+    const inside = (root, target) => {
+      const rel = relative(root, target);
+      return rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel);
+    };
+    if (!inside(resolve(this.projectRoot), artPath)) return false;
+    // M22 slice 15 (#283): a symlink inside the project pointing
+    // outside passed artifact-verify/preconditions on the target
+    // file — slice 14 fixed path traversal, not symlink targets.
+    try {
+      return inside(realpathSync(this.projectRoot), realpathSync(artPath));
+    } catch {
+      return true; // nonexistent: the existence check reports it
+    }
   }
 
   ensureNotAborted() {
@@ -2501,8 +2650,20 @@ export class WorkflowExecutor {
       return null;
     }
 
-    const explicitVerdict = payload.team_run?.verdict?.status
-      || payload.verdict?.status
+    // M22 slice 15 (#283): explicit failure fields ({ok:false},
+    // {passed:false}, {error}, {is_error:true}) fell through to
+    // the summary rationale and passed; a bare verdict string
+    // ({verdict:'fail'}) was never read either. Slice 14 fixed
+    // status:'error' only.
+    if (isFailedOk(payload.ok) || isFailedOk(payload.passed)
+      || isFailedOk(payload.success) || isFailedOk(payload.all_passed)
+      || payload.is_error === true
+      || (typeof payload.error === 'string' && payload.error.trim())
+      || (Array.isArray(payload.errors) && payload.errors.length > 0)) {
+      return { ok: false, verdict: 'fail', source: artPath };
+    }
+    const verdictField = payload.team_run?.verdict ?? payload.verdict;
+    const explicitVerdict = (typeof verdictField === 'string' ? verdictField : verdictField?.status)
       || payload.qa_status
       || payload.recommendation
       || payload.status
@@ -2544,7 +2705,11 @@ export class WorkflowExecutor {
     }
 
     candidates.push(resolve(this.projectRoot, 'specs', 'changes', this.changeId || '', `${phase.id}.json`));
-    const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
+    // M22 slice 15 (#283): judge evidence outside the project
+    // (path traversal or symlink) is not evidence, same rule as
+    // artifact-verify.
+    const uniqueCandidates = [...new Set(candidates.filter(Boolean))]
+      .filter((artPath) => this.artifactInsideProject(artPath));
 
     for (const artPath of uniqueCandidates) {
       const payload = this.loadArtifactPayload(artPath);
