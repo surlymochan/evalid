@@ -2082,3 +2082,218 @@ describe('M22 slice 13 audit fixes (#279)', () => {
     }
   });
 });
+
+describe('M22 slice 14 audit fixes (#281)', () => {
+  const phase14 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make14(projectRoot, registry, phase, input = {}, workflow = WORKFLOW) {
+    const changeId = 'chg-m22s14';
+    seedChange(projectRoot, changeId);
+    return new WorkflowExecutor({
+      workflow, phases: Array.isArray(phase) ? phase : [phase], registry, projectRoot, changeId,
+      input: { remote_available: true, ...input }, exitOnFailure: false,
+    });
+  }
+  async function expectFailed14(body, pattern = /atom_failed/) {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-'));
+    try {
+      const ex = make14(projectRoot, mockRegistry(projectRoot, 'I6a.tdd.run', body), phase14());
+      await assert.rejects(() => ex.run(), pattern);
+      return ex;
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  }
+
+  test('verdict synonyms round 2 and malformed ok fail the atom', async () => {
+    for (const ret of [
+      `{ failed: true }`, `{ error: 'boom' }`, `{ errors: ['boom'] }`,
+      `{ exit_code: 1 }`, `{ exitCode: 2 }`, `{ timed_out: true }`,
+      `{ status: 'timeout' }`, `{ status: 'cancelled' }`,
+      `{ state: 'failed' }`, `{ outcome: 'fail' }`,
+      `{ ok: NaN }`, `{ ok: -1 }`, `{ ok: Symbol('x') }`,
+      `[[{ ok: false }]]`, `['{"ok":false}']`,
+    ]) {
+      await expectFailed14(`export default async function run() { return ${ret}; }`);
+    }
+    // Controls: explicit ok:true still wins; zero exit code and
+    // empty errors are not failures.
+    for (const ret of [`{ ok: true, error: null }`, `{ exit_code: 0 }`, `{ errors: [] }`, `{ ok: true, failed: true }`]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-ctl-'));
+      try {
+        const ex = make14(projectRoot, mockRegistry(projectRoot, 'I6a.tdd.run',
+          `export default async function run() { return ${ret}; }`), phase14());
+        await ex.run();
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('spoofed AbortError and throwing name getter convert to atom_failed', async () => {
+    const ex = await expectFailed14(
+      `export default async function run() { const e = new Error('fake abort'); e.name = 'AbortError'; throw e; }`);
+    assert.equal(ex.runtime.phaseCosts.at(-1).status, 'failed');
+    await expectFailed14(
+      `export default async function run() {
+         const e = {};
+         Object.defineProperty(e, 'name', { get() { throw new Error('name getter'); } });
+         throw e;
+       }`);
+  });
+
+  test('python NaN/Infinity JSON literals do not drop the report', async () => {
+    const cases = [
+      ['import json\nprint(json.dumps({"ok": False, "score": float("nan")}))', /atom_failed/],
+      ['import json\nprint(json.dumps({"ok": True, "turns": float("inf")}))', /phase_budget_exceeded/],
+    ];
+    for (const [code, pattern] of cases) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-py-'));
+      try {
+        writeFileSync(resolve(projectRoot, 'pyatom.py'), code, 'utf8');
+        const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'python', script: resolve(projectRoot, 'pyatom.py') } } };
+        const ex = make14(projectRoot, registry, phase14({ turn_budget: 6 }));
+        await assert.rejects(() => ex.run(), pattern);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('cache-creation/details/Bedrock usage and wrapper turns are read', () => {
+    const anthropic = extractTokenUsage({ usage: { input_tokens: 100, output_tokens: 10, cache_creation: { ephemeral_5m_input_tokens: 5000, ephemeral_1h_input_tokens: 3000 } } });
+    assert.equal(anthropic.cache_write, 8000);
+    const openai = extractTokenUsage({ usage: { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 900 } } });
+    assert.equal(openai.cache_read, 900);
+    const bedrock = extractTokenUsage({ usage: { inputTokenCount: 999, outputTokenCount: 888, cacheReadInputTokenCount: 777, cacheWriteInputTokenCount: 666 } });
+    assert.equal(bedrock.input, 999);
+    assert.equal(bedrock.output, 888);
+    assert.equal(bedrock.cache_read, 777);
+    assert.equal(bedrock.cache_write, 666);
+    assert.equal(extractTokenUsage({ usageMetadata: { promptTokenCount: 100, thoughtsTokenCount: 5000 } }).output, 5000);
+    for (const key of ['steps', 'iterations', 'api_calls']) {
+      assert.equal(extractTokenUsage({ [key]: 99 }).turns, 99, key);
+    }
+    for (const key of ['payload', 'body', 'output']) {
+      assert.equal(extractTokenUsage({ [key]: { turns: 99 } }).turns, 99, key);
+    }
+  });
+
+  test('artifact-verify rejects directories and paths outside the project', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-art-'));
+    try {
+      mkdirSync(resolve(projectRoot, 'evidence.json'), { recursive: true });
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true }; }`);
+      const dirEx = make14(projectRoot, registry, phase14({
+        artifacts: [{ path: 'evidence.json' }], gate: { type: 'artifact-verify', on_fail: 'stop' },
+      }));
+      await assert.rejects(() => dirEx.run(), /gate_failed/);
+      rmSync(resolve(projectRoot, '.as-xflow'), { recursive: true, force: true });
+      const escEx = make14(projectRoot, registry, phase14({
+        artifacts: [{ path: '../../etc/hosts' }], gate: { type: 'artifact-verify', on_fail: 'stop' },
+      }));
+      await assert.rejects(() => escEx.run(), /gate_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('llm-judge does not default-pass garbage or error artifacts', async () => {
+    for (const payload of ['{}', 'not json at all', JSON.stringify({ status: 'error', summary: 'it broke' })]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-judge-'));
+      try {
+        writeFileSync(resolve(projectRoot, 'explore.json'), payload, 'utf8');
+        const ex = make14(projectRoot, { atoms: {} }, phase14({
+          id: 'explore', atoms: [], artifacts: [{ path: 'explore.json' }],
+          gate: { type: 'llm-judge', on_fail: 'stop' },
+        }), {}, { ...WORKFLOW, track: 'heavy' });
+        await assert.rejects(() => ex.run(), /gate_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+    // Control: a summary-only artifact still passes via rationale.
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-judge-ctl-'));
+    try {
+      writeFileSync(resolve(projectRoot, 'explore.json'),
+        JSON.stringify({ summary: 'explored the space, three options compared' }), 'utf8');
+      const ex = make14(projectRoot, { atoms: {} }, phase14({
+        id: 'explore', atoms: [], artifacts: [{ path: 'explore.json' }],
+        gate: { type: 'llm-judge', on_fail: 'stop' },
+      }), {}, { ...WORKFLOW, track: 'heavy' });
+      await ex.run();
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('state-only resume-position edit does not skip phases past the mirror', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-resume-'));
+    try {
+      const phases = ['plan2', 'execute', 'verify'].map((id) => phase14({ id, label: id }));
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run(input, ctx) { return ctx.phase.id === 'plan2' ? { ok: true } : { ok: false }; }`);
+      // No re-seed between runs: seedChange would overwrite the
+      // status mirror this test is about.
+      seedChange(projectRoot, 'chg-m22s14');
+      const make = () => new WorkflowExecutor({
+        workflow: WORKFLOW, phases, registry, projectRoot, changeId: 'chg-m22s14',
+        input: { remote_available: true }, exitOnFailure: false,
+      });
+      await assert.rejects(() => make().run(), /atom_failed/);
+      const statePath = resolve(projectRoot, '.as-xflow', 'workflow-state.json');
+      const state = JSON.parse(readFileSync(statePath, 'utf8'));
+      assert.equal(state.last_completed_phase, 'plan2');
+      state.last_completed_phase = 'verify';
+      state.completed_phases = ['plan2', 'execute', 'verify'];
+      writeFileSync(statePath, JSON.stringify(state), 'utf8');
+      // Mirror still says plan2: execute must run (and fail) again.
+      await assert.rejects(() => make().run(), /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('rerun target atom skipped by ceremony fails loud, not zero-atom completion', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-rerun-'));
+    try {
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: false }; }`);
+      const ex = make14(projectRoot, registry,
+        phase14({ atoms: [{ id: 'I6a.tdd.run', skip_when_local_only: true }] }),
+        { remote_available: false });
+      mkdirSync(resolve(projectRoot, '.as-xflow'), { recursive: true });
+      writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'), JSON.stringify({
+        workflow: WORKFLOW.name, change_id: 'chg-m22s14',
+        completed_phases: [], last_completed_phase: null,
+        rerun: { phase_id: 'execute', atom_id: 'I6a.tdd.run' },
+      }), 'utf8');
+      await assert.rejects(() => ex.run(), /rerun/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('unimplemented/unknown precondition predicates do not silently pass', async () => {
+    for (const pre of [
+      { phase_artifact: 'nope.json', predicate: 'nonempty' },
+      { phase_artifact: 'nope.json', predicate: 'truthy' },
+      { phase_artifact: 'nope.json', predicate: 'exist' },
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-pre-'));
+      try {
+        const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+          `export default async function run() { return { ok: true }; }`);
+        const ex = make14(projectRoot, registry, phase14({ preconditions: [pre] }));
+        await assert.rejects(() => ex.run(), /precondition_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+});

@@ -21,14 +21,20 @@ export const PHASE_COST_TOLERANCE_PCT = 5;
 // (promptTokenCount / candidatesTokenCount / totalTokenCount /
 // cachedContentTokenCount) dropped like a missing report.
 const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'tokens_total', 'tokens', 'totalTokenCount'];
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount'];
+// M22 slice 14 (#281): Bedrock Converse spellings (inputTokenCount /
+// outputTokenCount / cacheReadInputTokenCount /
+// cacheWriteInputTokenCount) and Gemini thoughtsTokenCount dropped
+// like a missing report, same alias hole as slice 13.
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'inputTokenCount'];
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'outputTokenCount', 'thoughtsTokenCount', 'reasoning_tokens'];
 // M22 slice 10 (#273): num_turns is the Claude Agent SDK result
 // field; total_turns / turns_used / numTurns are the same report
 // under other SDK spellings. Missing them dropped the report.
-const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used'];
-const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount'];
-const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens'];
+// M22 slice 14 (#281): steps / iterations / api_calls are the same
+// count under agent-framework spellings.
+const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used', 'steps', 'step_count', 'iterations', 'api_calls', 'request_count', 'num_requests'];
+const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount', 'cacheReadInputTokenCount', 'cached_tokens'];
+const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens', 'cacheWriteInputTokenCount'];
 
 // M22 slice 4 (#261): only real numbers and plain numeric strings
 // count. Number() coercion turned '' into 0, true into 1 and [99]
@@ -129,6 +135,14 @@ export function extractTokenUsage(result) {
     ...flatten(safeField(result, 'tokenUsage')),
     ...flatten(safeField(result, 'metrics')),
   ];
+  // M22 slice 14 (#281): OpenAI nests the cache count one level
+  // down (usage.prompt_tokens_details.cached_tokens) — the details
+  // objects are usage-shaped containers too.
+  for (const container of [...containers]) {
+    for (const key of ['prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details']) {
+      containers.push(...flatten(safeField(container, key)));
+    }
+  }
   // M22 slice 9 (#271): generic wrapper containers (data / result)
   // contribute turns only — token fields keep accounting semantics
   // on the usage-shaped containers above, so payload tokens under
@@ -141,7 +155,7 @@ export function extractTokenUsage(result) {
     if (depth > 4) return;
     for (const entry of flatten(value)) {
       turnContainers.push(entry);
-      for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats']) {
+      for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output']) {
         const nested = safeField(entry, key);
         if (nested && typeof nested === 'object') walkWrappers(nested, depth + 1);
       }
@@ -149,7 +163,8 @@ export function extractTokenUsage(result) {
   };
   // M22 slice 13 (#279): meta / metadata / response / stats
   // wrappers hid turns the same way data/result did (slice 9).
-  for (const key of ['data', 'result', 'meta', 'metadata', 'response', 'stats']) {
+  // M22 slice 14 (#281): payload / body / output wrappers too.
+  for (const key of ['data', 'result', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output']) {
     walkWrappers(safeField(result, key), 0);
   }
   // M22 slice 4 (#261): merge across containers. Returning the
@@ -178,7 +193,20 @@ export function extractTokenUsage(result) {
   const input = pickAcross(INPUT_KEYS, 'input');
   const output = pickAcross(OUTPUT_KEYS, 'output');
   const cacheRead = pickAcross(CACHE_READ_KEYS);
-  const cacheWrite = pickAcross(CACHE_WRITE_KEYS);
+  let cacheWrite = pickAcross(CACHE_WRITE_KEYS);
+  // M22 slice 14 (#281): Anthropic reports cache creation as an
+  // object (cache_creation: {ephemeral_5m_input_tokens,
+  // ephemeral_1h_input_tokens}) — the scalar key list never saw it
+  // and the ledger recorded cache_write 0. The two TTL buckets sum.
+  for (const container of containers) {
+    for (const key of ['cache_creation', 'cacheCreation']) {
+      const creation = safeField(container, key);
+      if (!creation || typeof creation !== 'object') continue;
+      const sum = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']
+        .reduce((acc, field) => acc + (pickValue(creation, field) || 0), 0);
+      if (sum > 0 && (cacheWrite === null || sum > cacheWrite)) cacheWrite = sum;
+    }
+  }
   // M22 slice 7 (#267): turns is the budget-checked field, so it
   // takes the max across containers and aliases — first-non-null
   // let a stray { turns: 0 } shadow usage.turns / turn_count and
