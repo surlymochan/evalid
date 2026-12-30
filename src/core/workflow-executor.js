@@ -138,9 +138,18 @@
  * prototype-getter and thrown-cause usage; the resume clamp no
  * longer needs mirror phase_attempts; artifact evidence symlinks
  * must resolve inside the project.
+ * M22 slice 16 (#285): agent_invoke stale artifacts no longer
+ * early-exit/recover (freshness checked, failure artifacts do not
+ * pass); shell atoms pipe and parse their JSON report like python
+ * atoms; parallel-batch abort drains siblings instead of crashing
+ * the driver in a finally; integrity v3 covers precondition
+ * equals values and stub_config; rerun prep and gate ack refuse
+ * under a live run lock; pending-gate symlinks are refused;
+ * manual human-gate approvals are consumed on use; agent_invoke
+ * expected artifacts outside the project are refused.
  */
 
-import { appendFileSync, copyFileSync, existsSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
 import { resolve, dirname, relative, isAbsolute, sep } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -1750,8 +1759,73 @@ export class WorkflowExecutor {
     } else if (def.type === 'shell') {
       const scriptPath = resolve(ROOT, def.script);
       const args = [atomRef.with?.subcommand || '', ...(atomRef.with?.args || [])].filter(Boolean);
-      const result = spawnSync('bash', [scriptPath, ...args], { stdio: 'inherit' });
-      const output = { ok: result.status === 0 };
+      // M22 slice 16 (#285): shell atoms ran with stdio inherit and
+      // returned only the exit code — a JSON report carrying
+      // ok:false / turns:99 on a zero exit completed the phase
+      // under cap, the slice-15 agent_invoke hole in shell form.
+      // Pipe both streams (passed through below), parse JSON
+      // candidates like the python branch, exit code authoritative.
+      const result = spawnSync('bash', [scriptPath, ...args], {
+        stdio: ['inherit', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const stdout = result.stdout || '';
+      const stderr = result.stderr || '';
+      if (stdout) process.stdout.write(stdout);
+      if (stderr) process.stderr.write(stderr);
+      const candidates = [];
+      const noteShellCandidate = (candidate) => {
+        if (Array.isArray(candidate)) {
+          let first = null;
+          for (const entry of candidate) {
+            const noted = noteShellCandidate(entry);
+            if (noted && !first) first = noted;
+          }
+          return first;
+        }
+        if (candidate && typeof candidate === 'object') {
+          candidates.push(candidate);
+          return candidate;
+        }
+        return null;
+      };
+      let parsed = {};
+      for (const text of [stdout, stderr]) {
+        if (!text.trim()) continue;
+        try {
+          const noted = noteShellCandidate(parseJsonLoose(text.trim()));
+          if (noted && Object.keys(parsed).length === 0 && text === stdout) parsed = noted;
+          continue;
+        } catch { /* scan lines below */ }
+        for (const line of text.trim().split('\n')) {
+          try {
+            const noted = noteShellCandidate(parseJsonLoose(line.trim()));
+            if (noted && Object.keys(parsed).length === 0 && text === stdout) parsed = noted;
+          } catch { /* not a JSON line */ }
+        }
+      }
+      const mergedUsage = {};
+      for (const candidate of candidates) {
+        const usage = extractTokenUsage(candidate);
+        if (!usage) continue;
+        for (const field of ['turns', 'input', 'output', 'cache_read', 'cache_write', 'total']) {
+          if (usage[field] > (mergedUsage[field] || 0)) mergedUsage[field] = usage[field];
+        }
+      }
+      const output = {
+        ...parsed,
+        ...(mergedUsage.turns ? { turns: mergedUsage.turns } : {}),
+        ...(mergedUsage.input ? { input_tokens: mergedUsage.input } : {}),
+        ...(mergedUsage.output ? { output_tokens: mergedUsage.output } : {}),
+        ...(mergedUsage.cache_read ? { cache_read_input_tokens: mergedUsage.cache_read } : {}),
+        ...(mergedUsage.cache_write ? { cache_creation_input_tokens: mergedUsage.cache_write } : {}),
+        ...(mergedUsage.total ? { total_tokens: mergedUsage.total } : {}),
+        ok: result.status === 0 && !result.error && atomResultOk(parsed),
+      };
+      if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
+        output.stdout_tail = stdout.trim().slice(-2000);
+      }
       this.captureAtomResult(atomRef.id, output);
       await this.logAtomRun({
         ...logBase,
@@ -2010,6 +2084,17 @@ export class WorkflowExecutor {
       case 'human': {
         // Write a gate decision record and pause
         const gateFile = resolve(this.projectRoot, '.as-xflow', 'pending-gates', `${phase.id}.json`);
+        // M22 slice 16 (#285): a symlinked gate file/dir reads an
+        // approval from (and writes the pending record to) outside
+        // the project — refuse instead of following it.
+        for (const candidate of [dirname(gateFile), gateFile]) {
+          try {
+            if (lstatSync(candidate).isSymbolicLink()) {
+              return { ok: false, verdict: 'gate_symlink', gate_file: gateFile,
+                error: `pending-gate path is a symlink, refusing to follow it: ${candidate}` };
+            }
+          } catch { /* absent is fine; created below */ }
+        }
         const autoApproveHumanGates = ['1', 'true', 'yes'].includes(String(process.env.XFLOW_AUTO_HUMAN_GATES || '').toLowerCase());
         if (existsSync(gateFile)) {
           try {
@@ -2026,6 +2111,20 @@ export class WorkflowExecutor {
             if (pending.status === 'approved'
               && (!pending.phase || pending.phase === phase.id)
               && (!this.changeId || sameChangeId(pending.change_id, this.changeId))) {
+              // M22 slice 16 (#285): a manual approval is one human
+              // decision for one entry — consume it so a later
+              // re-entry cannot replay it without a new ack.
+              // Auto-approvals (env mode) stay on file as before.
+              if (pending.approved_by !== 'xflow-auto-human-gate') {
+                try {
+                  writeFileSync(gateFile, JSON.stringify({
+                    ...pending, status: 'consumed', consumed_at: new Date().toISOString(),
+                  }, null, 2));
+                } catch (error) {
+                  return { ok: false, verdict: 'gate_consume_failed', gate_file: gateFile,
+                    error: `could not consume human-gate approval: ${error?.message || error}` };
+                }
+              }
               console.log(`  ✓ Human gate approved: ${phase.id}`);
               return { ok: true, verdict: 'approved', gate_file: gateFile };
             }
@@ -2136,7 +2235,8 @@ export class WorkflowExecutor {
         const stamp = parsed?.workflow_integrity;
         if (sameChange && !(parsed?.rerun && typeof parsed.rerun === 'object' && parsed.rerun.phase_id)
           && (!stamp?.digest || !stamp?.execution_policy_digest
-            || !stamp?.execution_policy_v2_digest)) {
+            || !stamp?.execution_policy_v2_digest
+            || !stamp?.execution_policy_v3_digest)) {
           const status = this.readChangeStatus();
           // M22 slice 8 (#269): a mirror without change_id is still
           // this change's mirror — it lives under
@@ -2268,6 +2368,17 @@ export class WorkflowExecutor {
         + 'config or parallel policy changed mid-change; restore the workflow, or prepare '
         + 'an explicit rerun / delete both state files to start fresh');
     }
+    // M22 slice 16 (#285): v3 policy (precondition equals value,
+    // stub_config). Absent is a pre-v3 stamp: accepted once,
+    // stamped on the next save.
+    if (stored?.execution_policy_v3_digest
+      && stored.execution_policy_v3_digest !== this.workflowManifest.execution_policy_v3_digest) {
+      this.fail(null, 'workflow_integrity_mismatch',
+        `${source} execution-policy v3 digest ${stored.execution_policy_v3_digest} != current `
+        + `${this.workflowManifest.execution_policy_v3_digest} — precondition values or stub `
+        + 'config changed mid-change; restore the workflow, or prepare an explicit rerun / '
+        + 'delete both state files to start fresh');
+    }
   }
 
   // This change's phase_attempts as mirrored into status.json by
@@ -2338,6 +2449,7 @@ export class WorkflowExecutor {
       ...this.workflowManifest,
       execution_policy: undefined,
       execution_policy_v2: undefined,
+      execution_policy_v3: undefined,
     };
     this.writeJsonAtomic(this.stateFile, payload);
     if (this.changeStatusFile) {
@@ -2482,27 +2594,40 @@ export class WorkflowExecutor {
     let running = 0;
     let usedBudget = 0;
     let completed = 0;
+    // M22 slice 16 (#285): ensureNotAborted threw inside the
+    // finally-launched launchReady, crashing the driver process
+    // uncaught (lock left behind); and a rejected batch returned
+    // while sibling atoms were still running, so run() released
+    // the run lock with atoms still writing. Record the first
+    // error, launch nothing new after it, and settle only once
+    // every launched sibling has drained.
+    let firstError = null;
 
     return new Promise((resolveBatch, rejectBatch) => {
+      const settle = () => {
+        if (running > 0) return;
+        if (firstError) { rejectBatch(firstError); return; }
+        if (completed >= atomRefs.length) resolveBatch(results);
+      };
       const launchReady = () => {
-        this.ensureNotAborted();
-        if (completed >= atomRefs.length) {
-          resolveBatch(results);
-          return;
+        if (!firstError) {
+          try {
+            this.ensureNotAborted();
+          } catch (error) {
+            firstError = error;
+          }
         }
-
+        if (firstError) { settle(); return; }
         while (cursor < atomRefs.length) {
           const atomRef = atomRefs[cursor];
           const charge = this.concurrencyPolicy.chargeFor(atomRef, this.registry);
           if (running > 0 && usedBudget + charge > this.maxParallelAgents) {
             break;
           }
-
           const index = cursor;
           cursor += 1;
           running += 1;
           usedBudget += charge;
-
           Promise.resolve()
             .then(() => {
               this.ensureNotAborted();
@@ -2511,7 +2636,9 @@ export class WorkflowExecutor {
             .then((result) => {
               results[index] = result;
             })
-            .catch(rejectBatch)
+            .catch((error) => {
+              if (!firstError) firstError = error;
+            })
             .finally(() => {
               running -= 1;
               usedBudget -= charge;
@@ -2519,13 +2646,9 @@ export class WorkflowExecutor {
               launchReady();
             });
         }
+        settle();
       };
-
-      try {
-        launchReady();
-      } catch (error) {
-        rejectBatch(error);
-      }
+      launchReady();
     });
   }
 
