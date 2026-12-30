@@ -6,8 +6,9 @@
  *
  * Returns { ok, status, task_file } for workflow state tracking.
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, statSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { resolve, dirname, relative, isAbsolute, sep } from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { persistSyntheticPhaseRun, defaultVerdictForPhase } from '../../agent_team/common.js';
 import { createAgentEventSink } from '../agent-stream.js';
@@ -52,6 +53,22 @@ export default async function agentInvoke(args, context) {
   writeFileSync(promptFile, promptText);
 
   const artifactPath = resolve(projectRoot, expectedArtifact);
+  // M22 slice 16 (#285): the expected artifact is written (stub)
+  // and read as evidence (CLI) with no containment — a template
+  // resolving outside the project wrote there and passed on the
+  // outside file, while slice 15 confined artifact-verify/judge
+  // evidence inside. Refuse outside paths (symlink targets too).
+  if (!pathInsideProject(projectRoot, artifactPath)) {
+    return {
+      ok: false,
+      status: 'artifact_outside_project',
+      adapter: adapterResolution.adapter,
+      adapter_reason: adapterResolution.reason || null,
+      task_file: `.as-xflow/pending-tasks/${taskId}.json`,
+      expected_artifact: artifactPath,
+      error: `expected artifact resolves outside the project: ${artifactPath}`,
+    };
+  }
   const timeoutMs = resolveAgentTimeoutMs(agentCfg, adapterResolution.adapter);
   const killAfterMs = agentCfg.kill_after_ms || 2_000;
   const retries = agentCfg.retries || 0;
@@ -320,6 +337,60 @@ function createAgentStreamSink(opts) {
   }
 }
 
+// M22 slice 16 (#285): artifact freshness. A pre-existing expected
+// artifact triggered early-artifact-exit at the first poll (killing
+// the agent before it reported usage) and satisfied timeout
+// recovery — stale evidence completed the phase. Snapshot the
+// artifact before spawn; only a changed artifact counts.
+function artifactStamp(filePath) {
+  try {
+    const info = statSync(filePath);
+    if (!info.isFile()) return null;
+    const hash = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+    return `${info.size}:${info.mtimeMs}:${hash}`;
+  } catch {
+    return null;
+  }
+}
+
+function artifactChanged(filePath, baseline) {
+  const now = artifactStamp(filePath);
+  return now !== null && now !== baseline;
+}
+
+// A fresh artifact that explicitly reports failure is not a pass:
+// {ok:false} early-exited with code forced to 0.
+function artifactReportsFailure(artifact) {
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) return false;
+  if (artifact.ok === false || artifact.passed === false || artifact.success === false) return true;
+  const verdict = artifact.verdict?.status || artifact.verdict || artifact.status;
+  return typeof verdict === 'string'
+    && ['fail', 'failed', 'failure', 'error', 'rejected', 'blocked'].includes(verdict.trim().toLowerCase());
+}
+
+function pathInsideProject(projectRoot, target) {
+  const inside = (root, candidate) => {
+    const rel = relative(root, candidate);
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  };
+  if (!inside(resolve(projectRoot), target)) return false;
+  try {
+    const realRoot = realpathSync(projectRoot);
+    let probe = target;
+    for (;;) {
+      try {
+        return inside(realRoot, realpathSync(probe)) || resolve(probe) === resolve(projectRoot);
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) return false;
+        probe = parent;
+      }
+    }
+  } catch {
+    return true;
+  }
+}
+
 async function runProc(cmd, args, opts) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
@@ -366,9 +437,14 @@ async function runProc(cmd, args, opts) {
       artifactPollHandle = setInterval(() => {
         if (settled || resolvedArtifact) return;
         if (!existsSync(opts.expectedArtifact)) return;
+        if (!artifactChanged(opts.expectedArtifact, opts.artifactBaseline ?? null)) return;
         try {
           resolvedArtifact = JSON.parse(readFileSync(opts.expectedArtifact, 'utf8'));
         } catch {
+          return;
+        }
+        if (artifactReportsFailure(resolvedArtifact)) {
+          resolvedArtifact = null;
           return;
         }
         earlyArtifactExit = true;
@@ -410,10 +486,10 @@ async function runProc(cmd, args, opts) {
   });
 }
 
-async function resolveOutputJson(expectedPath, timeoutMs) {
+async function resolveOutputJson(expectedPath, timeoutMs, baseline = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (existsSync(expectedPath)) {
+    if (existsSync(expectedPath) && artifactChanged(expectedPath, baseline)) {
       try { return JSON.parse(readFileSync(expectedPath, 'utf8')); } catch { }
     }
     await new Promise((r) => setTimeout(r, 500));
@@ -428,18 +504,23 @@ async function runCodexExec(prompt, opts) {
   }
   args.push(prompt);
   const sink = createAgentStreamSink(opts);
+  const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
-    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000);
+    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
     let timedOutRecovered = false;
-    if (output && timedOut) {
+    if (output && artifactReportsFailure(output) && code === 0) {
+      code = 1;
+      stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
+    }
+    if (output && !artifactReportsFailure(output) && timedOut) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && earlyArtifactExit) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit) {
       code = 0;
       signal = null;
     }
@@ -451,21 +532,26 @@ async function runCodexExec(prompt, opts) {
 
 async function runClaudeCli(prompt, opts) {
   const sink = createAgentStreamSink(opts);
+  const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
     let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('claude', [
       '-p', '--dangerously-skip-permissions', '--no-session-persistence',
       '--output-format', 'stream-json', '--verbose', prompt,
-    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000);
+    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
     let timedOutRecovered = false;
-    if (output && timedOut) {
+    if (output && artifactReportsFailure(output) && code === 0) {
+      code = 1;
+      stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
+    }
+    if (output && !artifactReportsFailure(output) && timedOut) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && earlyArtifactExit) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit) {
       code = 0;
       signal = null;
     }
@@ -489,6 +575,7 @@ async function runPencilCli(prompt, opts) {
   if (opts.exportPreview) {
     args.push('--export', opts.previewArtifact, '--export-type', 'png');
   }
+  const artifactBaseline = artifactStamp(outputPath);
   let { code, signal, stdout, stderr, timedOut, forceKilled } = await runProc('pencil', args, {
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs,
@@ -497,7 +584,7 @@ async function runPencilCli(prompt, opts) {
   });
   const artifact = resolvePencilArtifact(outputPath, opts, { requirePreview: code !== 0 || timedOut });
   let artifactRecovered = false;
-  if (artifact && (code !== 0 || timedOut)) {
+  if (artifact && (code !== 0 || timedOut) && artifactChanged(outputPath, artifactBaseline)) {
     artifactRecovered = true;
     code = 0;
     signal = null;
@@ -810,6 +897,9 @@ function writeAuxiliaryStubArtifacts(stubCfg, { projectRoot, changeId, phase }) 
   for (const file of stubCfg.extra_json_files || []) {
     const path = materializeValue(file.path || '', { changeId, projectRoot, phaseId: phase.id, phaseLabel: phase.label || '' });
     if (!path) continue;
+    // M22 slice 16 (#285): stub auxiliary files stay inside the
+    // project, same containment as the expected artifact.
+    if (!pathInsideProject(projectRoot, resolve(projectRoot, path))) continue;
     writeJsonFile(resolve(projectRoot, path), materializeValue(file.payload || {}, {
       changeId,
       projectRoot,

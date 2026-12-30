@@ -182,6 +182,34 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     })),
   };
 
+  // M22 slice 16 (#285): the v1/v2 policies never covered the
+  // precondition `equals` value or the registry stub_config —
+  // editing either mid-change (a stub verdict/summary that
+  // fabricates a pass, a precondition target that always matches)
+  // left every digest unchanged. The v3 policy covers them with
+  // the same migration semantics as v2: a stored stamp without v3
+  // is accepted once and re-stamped, a present-but-different v3
+  // stops loud.
+  const executionPolicyV3 = {
+    version: 3,
+    phases: phases.map((phase) => ({
+      id: phase.id,
+      preconditions: (phase?.preconditions || []).map((pre) => ({
+        phase_artifact: pre?.phase_artifact || null,
+        predicate: pre?.predicate || null,
+        has_value: Boolean(pre) && Object.hasOwn(pre, 'value'),
+        value: pre?.value ?? null,
+      })),
+      atoms: (phase?.atoms || []).map((atomRef) => ({
+        id: atomRef.id,
+        stub_config: registry.atoms?.[atomRef.id]?.stub_config ?? null,
+      })),
+      gate_stub_config: phase?.gate?.atom
+        ? (registry.atoms?.[phase.gate.atom]?.stub_config ?? null)
+        : null,
+    })),
+  };
+
   return {
     ...body,
     workflow_path: workflowPath ? resolve(workflowPath) : null,
@@ -190,5 +218,7 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     execution_policy_digest: hashPayload(executionPolicy),
     execution_policy_v2: executionPolicyV2,
     execution_policy_v2_digest: hashPayload(executionPolicyV2),
+    execution_policy_v3: executionPolicyV3,
+    execution_policy_v3_digest: hashPayload(executionPolicyV3),
   };
 }

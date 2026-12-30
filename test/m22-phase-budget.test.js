@@ -2576,3 +2576,240 @@ describe('M22 slice 15 audit fixes (#283)', () => {
     }
   });
 });
+
+describe('M22 slice 16 audit fixes (#285)', () => {
+  const phase16 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'I6a.tdd.run' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make16(projectRoot, registry, phase, input = {}, extra = {}) {
+    const changeId = 'chg-m22s16';
+    seedChange(projectRoot, changeId);
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: Array.isArray(phase) ? phase : [phase], registry,
+      projectRoot, changeId, input: { remote_available: true, ...input },
+      exitOnFailure: false, ...extra,
+    });
+  }
+  function agentRegistry16(projectRoot, script, agentConfig = {}) {
+    const fakeBin = resolve(projectRoot, 'bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(resolve(fakeBin, 'claude'), script, 'utf8');
+    chmodSync(resolve(fakeBin, 'claude'), 0o755);
+    return { atoms: { 'I1.team.run': {
+      track: 'heavy', type: 'agent_invoke',
+      module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+      agent_config: { adapter: 'claude_cli', timeout_ms: 20000, ...agentConfig },
+      expected_artifact: 'specs/changes/${change_id}/artifact.json',
+      prompt: 'fake claude task',
+    } } };
+  }
+
+  test('agent_invoke stale artifact does not early-exit or recover', async () => {
+    const originalPath = process.env.PATH || '';
+    // Pre-existing failure artifact + agent that writes nothing and
+    // would run long: the stale file must not kill the agent and
+    // complete the phase. Timeout recovery must not accept it either.
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-stale-'));
+    try {
+      const changeDir = seedChange(projectRoot, 'chg-m22s16');
+      writeFileSync(resolve(changeDir, 'artifact.json'), '{"ok":false,"stale":true}', 'utf8');
+      const registry = agentRegistry16(projectRoot, '#!/bin/sh\nexec sleep 5\n', { timeout_ms: 800, kill_after_ms: 200 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      const ex = make16(projectRoot, registry, phase16({ atoms: [{ id: 'I1.team.run' }] }));
+      await assert.rejects(() => ex.run(), /atom_failed/);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+    // Control: a fresh artifact written during the attempt still
+    // early-exits and its usage still reaches the ledger.
+    const freshRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-fresh-'));
+    try {
+      const registry = agentRegistry16(freshRoot, [
+        '#!/bin/sh',
+        'mkdir -p "$PWD/specs/changes/chg-m22s16"',
+        'echo \'{"ok":true}\' > "$PWD/specs/changes/chg-m22s16/artifact.json"',
+        'echo \'{"type":"result","num_turns":3,"usage":{"input_tokens":10}}\'',
+        'exec sleep 5',
+      ].join('\n'));
+      process.env.PATH = `${resolve(freshRoot, 'bin')}:${originalPath}`;
+      const ex = make16(freshRoot, registry, phase16({ atoms: [{ id: 'I1.team.run' }] }));
+      await ex.run();
+      assert.equal(ex.runtime.phaseCosts.at(-1).tokens.turns, 3);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(freshRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('shell atom JSON report reaches verdict and budget', async () => {
+    for (const [script, pattern] of [
+      ['echo \'{"ok":false,"turns":3}\'\nexit 0', /atom_failed/],
+      ['echo \'{"ok":true,"turns":99}\'\nexit 0', /phase_budget_exceeded/],
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-shell-'));
+      try {
+        writeFileSync(resolve(projectRoot, 'atom.sh'), `#!/bin/bash\n${script}\n`, 'utf8');
+        const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'shell', script: resolve(projectRoot, 'atom.sh') } } };
+        await assert.rejects(() => make16(projectRoot, registry, phase16()).run(), pattern);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+    const okRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-shell-ok-'));
+    try {
+      writeFileSync(resolve(okRoot, 'atom.sh'), '#!/bin/bash\necho \'{"ok":true,"turns":3}\'\n', 'utf8');
+      const registry = { atoms: { 'I6a.tdd.run': { track: 'lite', type: 'shell', script: resolve(okRoot, 'atom.sh') } } };
+      const ex = make16(okRoot, registry, phase16());
+      await ex.run();
+      assert.equal(ex.runtime.phaseCosts.at(-1).tokens.turns, 3);
+    } finally {
+      rmSync(okRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('parallel batch abort drains siblings instead of crashing', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-par-'));
+    try {
+      const mockDir = resolve(projectRoot, 'mock-atoms');
+      mkdirSync(mockDir, { recursive: true });
+      writeFileSync(resolve(mockDir, 'a.mjs'),
+        `import { writeFileSync } from 'node:fs';\n`
+        + `export default async function run(input, ctx) { await new Promise((r) => setTimeout(r, 500)); `
+        + `writeFileSync(ctx.projectRoot + '/sibling-done.txt', 'done'); return { ok: true, turns: 1 }; }`, 'utf8');
+      writeFileSync(resolve(mockDir, 'b.mjs'),
+        `export default async function run() { await new Promise((r) => setTimeout(r, 50)); return { ok: true }; }`, 'utf8');
+      const registry = { atoms: {
+        'A.one': { track: 'lite', type: 'js', module: resolve(mockDir, 'a.mjs') },
+        'B.two': { track: 'lite', type: 'js', module: resolve(mockDir, 'b.mjs') },
+      } };
+      const abort = new AbortController();
+      const ex = make16(projectRoot, registry, phase16({
+        atoms: [{ id: 'A.one', parallel_group: 'g' }, { id: 'B.two', parallel_group: 'g' }],
+      }), {}, { abortSignal: abort.signal });
+      setTimeout(() => abort.abort(), 100);
+      await assert.rejects(() => ex.run(), /canceled/);
+      // The sibling settled before run() returned (lock release), so
+      // no atom is still writing after the run is over.
+      assert.equal(existsSync(resolve(projectRoot, 'sibling-done.txt')), true);
+      assert.equal(existsSync(resolve(projectRoot, '.as-xflow', 'workflow.lock')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('integrity v3 covers precondition value and stub_config', () => {
+    const mk = (value, stub) => buildWorkflowManifest({
+      workflow: WORKFLOW,
+      registry: { atoms: { 'I1.team.run': { type: 'agent_invoke', module: 'm.js', stub_config: stub } } },
+      phases: [phase16({
+        atoms: [{ id: 'I1.team.run' }],
+        preconditions: [{ phase_artifact: 'a.json', predicate: 'equals', value }],
+      })],
+    });
+    const a = mk('expected', { summary: 'real' });
+    const b = mk('anything', { summary: 'fake pass', verdict: 'accept' });
+    assert.ok(a.execution_policy_v3_digest);
+    assert.notEqual(a.execution_policy_v3_digest, b.execution_policy_v3_digest);
+    assert.equal(mk('expected', { summary: 'real' }).execution_policy_v3_digest, a.execution_policy_v3_digest);
+  });
+
+  test('rerun prep and gate ack refuse while a run lock is live', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-lock-'));
+    try {
+      seedChange(projectRoot, 'chg-m22s16');
+      mkdirSync(resolve(projectRoot, '.as-xflow', 'pending-gates'), { recursive: true });
+      writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'),
+        JSON.stringify({ change_id: 'chg-m22s16', last_completed_phase: 'execute', phase_attempts: { execute: 10 } }), 'utf8');
+      writeFileSync(resolve(projectRoot, '.as-xflow', 'pending-gates', 'execute.json'),
+        JSON.stringify({ phase: 'execute', change_id: 'chg-m22s16', status: 'pending_human' }), 'utf8');
+      writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow.lock'),
+        JSON.stringify({ pid: process.pid, run_id: 'wf_live', change_id: 'chg-m22s16', started_at: new Date().toISOString() }), 'utf8');
+      assert.throws(
+        () => prepareWorkflowRerun({ workflow: WORKFLOW, phases: [phase16()], projectRoot, changeId: 'chg-m22s16', phaseId: 'execute' }),
+        /workflow_run_locked/);
+      assert.throws(() => ackPendingGate(projectRoot, 'execute'), /workflow_run_locked/);
+      // A stale lock (dead pid) does not block ack.
+      writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow.lock'),
+        JSON.stringify({ pid: 999999999, run_id: 'wf_dead', change_id: 'chg-m22s16' }), 'utf8');
+      assert.equal(ackPendingGate(projectRoot, 'execute').status, 'approved');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('pending-gate symlink does not write or approve outside', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-glink-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s16-gout-'));
+    try {
+      mkdirSync(resolve(projectRoot, '.as-xflow', 'pending-gates'), { recursive: true });
+      const target = resolve(outside, 'victim.json');
+      writeFileSync(target, JSON.stringify({ phase: 'execute', change_id: 'chg-m22s16', status: 'pending_human' }), 'utf8');
+      symlinkSync(target, resolve(projectRoot, '.as-xflow', 'pending-gates', 'execute.json'));
+      assert.throws(() => ackPendingGate(projectRoot, 'execute'), /symlink/);
+      assert.equal(JSON.parse(readFileSync(target, 'utf8')).status, 'pending_human');
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true }; }`);
+      const ex = make16(projectRoot, registry, phase16({ gate: { type: 'human', on_fail: 'stop' } }));
+      await assert.rejects(() => ex.run(), /gate_failed/);
+      assert.equal(JSON.parse(readFileSync(target, 'utf8')).status, 'pending_human');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('manual human-gate approval is consumed on use', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-replay-'));
+    try {
+      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+        `export default async function run() { return { ok: true, turns: 1 }; }`);
+      const phase = phase16({ gate: { type: 'human', on_fail: 'stop' } });
+      await assert.rejects(() => make16(projectRoot, registry, phase).run(), /gate_failed/);
+      ackPendingGate(projectRoot, 'execute');
+      await make16(projectRoot, registry, phase).run();
+      // Re-entry (resume position reset in both files, as a fresh
+      // entry would see it) must not replay the same approval.
+      for (const file of [
+        resolve(projectRoot, '.as-xflow', 'workflow-state.json'),
+        resolve(projectRoot, 'specs', 'changes', 'chg-m22s16', 'status.json'),
+      ]) {
+        const state = JSON.parse(readFileSync(file, 'utf8'));
+        state.last_completed_phase = null;
+        writeFileSync(file, JSON.stringify(state), 'utf8');
+      }
+      await assert.rejects(() => make16(projectRoot, registry, phase).run(), /gate_failed/);
+      // A fresh ack approves the re-entry.
+      ackPendingGate(projectRoot, 'execute');
+      await make16(projectRoot, registry, phase).run();
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('agent_invoke expected artifact outside the project is refused', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-out-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s16-outside-'));
+    try {
+      const target = resolve(outside, 'evil.json');
+      const rel = `../${target.split('/').slice(-2).join('/')}`;
+      const registry = { atoms: { 'I1.team.run': {
+        track: 'heavy', type: 'agent_invoke',
+        module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+        agent_config: { adapter: 'stub' },
+        expected_artifact: rel,
+        prompt: 'x',
+        stub_config: { summary: 's' },
+      } } };
+      const ex = make16(projectRoot, registry, phase16({ atoms: [{ id: 'I1.team.run' }] }));
+      await assert.rejects(() => ex.run(), /atom_failed/);
+      assert.equal(existsSync(target), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, renameSync, rmSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
+import { assertNoLiveRunLock } from './run-lock.js';
 
 function nowIso() {
   return new Date().toISOString();
@@ -66,6 +67,7 @@ export function prepareWorkflowRerun({
     throw new Error(`Atom "${atomId}" is not present in phase "${phaseId}"`);
   }
 
+  assertNoLiveRunLock(projectRoot, 'prepare a rerun');
   const phaseOrder = phases.map((phase) => phase.id);
   const phaseIndex = phaseOrder.indexOf(phaseId);
   const previousPhase = phaseIndex > 0 ? phaseOrder[phaseIndex - 1] : null;
