@@ -119,10 +119,20 @@
  * reports merge turns/tokens; a stale rerun request fails loud
  * instead of completing a phase with zero atoms; a human-gate
  * approval naming another phase does not wave through.
+ * M22 slice 14 (#281): verdict synonyms round 2 (failed/error/
+ * exit_code/timed_out/state/outcome, ok:NaN/negative/Symbol,
+ * nested-array and JSON-string array elements); a spoofed
+ * AbortError throw converts like any atom throw; python
+ * NaN/Infinity JSON literals no longer drop the report;
+ * cache-creation/details/Bedrock usage shapes read; artifact
+ * evidence must be a regular file inside the project; llm-judge
+ * no longer default-passes garbage artifacts; the resume
+ * position cross-checks the status mirror; a skip-filtered rerun
+ * target fails loud; precondition predicates all implemented.
  */
 
 import { appendFileSync, copyFileSync, existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
-import { resolve, dirname } from 'path';
+import { resolve, dirname, relative, isAbsolute, sep } from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { randomUUID } from 'crypto';
@@ -134,6 +144,23 @@ import { isValidIdSegment, foldIdSegment } from './id-segment.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
+
+// M22 slice 14 (#281): python json.dumps emits bare NaN / Infinity
+// / -Infinity literals by default (allow_nan), which JSON.parse
+// rejects — the whole report (ok, turns) was dropped and a zero
+// exit completed the phase. Strict parse first; on failure retry
+// with the literals mapped to JSON numbers (Infinity -> 1e400,
+// which parses back to Infinity and reads as huge; NaN -> null).
+function parseJsonLoose(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(String(text)
+      .replace(/-Infinity\b/g, '-1e400')
+      .replace(/\bInfinity\b/g, '1e400')
+      .replace(/\bNaN\b/g, 'null'));
+  }
+}
 
 function tail(value, maxChars = 4000) {
   if (value == null) return null;
@@ -153,6 +180,11 @@ export function isFailedOk(value) {
   // array/object values — read as truthy and completed the phase.
   if (typeof value === 'bigint') return value <= 0n;
   if (value !== undefined && typeof value === 'object') return true;
+  // M22 slice 14 (#281): NaN, negative numbers, symbols and
+  // functions are not verdicts either — all read as truthy and
+  // completed the phase.
+  if (typeof value === 'number') return !(value > 0);
+  if (typeof value === 'symbol' || typeof value === 'function') return true;
   return typeof value === 'string'
     && ['false', '0', 'no', 'off', 'fail', 'failed', 'error'].includes(value.trim().toLowerCase());
 }
@@ -175,11 +207,28 @@ export function verdictSynonymFailed(result) {
     const value = readResultField(result, key);
     if (value !== undefined && isFailedOk(value)) return true;
   }
-  for (const key of ['status', 'verdict']) {
+  // M22 slice 14 (#281): the boolean/exit-code/error synonyms —
+  // {failed:true}, {timed_out:true}, {exit_code:1}, a non-empty
+  // error string or errors list, all with no ok, completed the
+  // phase on a zero exit. Still only consulted when ok is absent.
+  for (const key of ['failed', 'failure', 'timed_out', 'timeout', 'cancelled', 'canceled', 'aborted']) {
+    if (readResultField(result, key) === true) return true;
+  }
+  for (const key of ['exit_code', 'exitCode', 'returncode', 'return_code']) {
+    const value = readResultField(result, key);
+    if (typeof value === 'number' && value !== 0) return true;
+  }
+  const error = readResultField(result, 'error');
+  if (typeof error === 'string' && error.trim()) return true;
+  const errors = readResultField(result, 'errors');
+  if (Array.isArray(errors) && errors.length > 0) return true;
+  for (const key of ['status', 'verdict', 'state', 'outcome']) {
     const raw = readResultField(result, key);
     const value = raw && typeof raw === 'object' ? readResultField(raw, 'status') : raw;
     if (typeof value === 'string'
-      && ['fail', 'failed', 'failure', 'error', 'rejected', 'reject', 'blocked'].includes(value.trim().toLowerCase())) {
+      && ['fail', 'failed', 'failure', 'error', 'rejected', 'reject', 'blocked',
+        'timeout', 'timed_out', 'cancelled', 'canceled', 'aborted', 'incomplete']
+        .includes(value.trim().toLowerCase())) {
       return true;
     }
   }
@@ -347,10 +396,26 @@ export function normalizeAtomOutput(output) {
     // a JS array report's token fields were dropped while python
     // candidates merge them (slice 11).
     const usage = extractTokenUsage(output);
-    return {
-      ok: !output.some((entry) => entry && typeof entry === 'object'
+    // M22 slice 14 (#281): recurse into nested arrays and
+    // JSON-string elements — [[{ok:false}]] and ['{"ok":false}']
+    // passed while the python candidate scan already recursed.
+    const entryFailed = (entry, depth = 0) => {
+      if (depth > 4) return false;
+      if (typeof entry === 'string') {
+        const trimmed = entry.trim();
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
+          || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          try { return entryFailed(JSON.parse(trimmed), depth + 1); } catch { return false; }
+        }
+        return false;
+      }
+      if (Array.isArray(entry)) return entry.some((inner) => entryFailed(inner, depth + 1));
+      return Boolean(entry && typeof entry === 'object'
         && (isFailedOk(readResultField(entry, 'ok'))
-          || (readResultField(entry, 'ok') === undefined && verdictSynonymFailed(entry)))),
+          || (readResultField(entry, 'ok') === undefined && verdictSynonymFailed(entry))));
+    };
+    return {
+      ok: !output.some((entry) => entryFailed(entry)),
       value: output,
       ...(usage?.turns ? { turns: usage.turns } : {}),
       ...(usage?.total ? { total_tokens: usage.total } : {}),
@@ -851,6 +916,15 @@ export class WorkflowExecutor {
       if (phase.condition) {
         const inputVal = this.input[phase.condition.input_field];
         if (inputVal !== phase.condition.equals) {
+          // M22 slice 14 (#281): an explicitly prepared rerun of
+          // this phase must not be silently skipped past — the
+          // rerun request would never be satisfied or cleared.
+          if (rerunRequest?.phase_id === phase.id) {
+            this.fail(phase, 'rerun_phase_skipped',
+              `rerun of phase "${phase.id}" cannot run: condition `
+              + `${phase.condition.input_field} !== ${JSON.stringify(phase.condition.equals)}; `
+              + 'fix the input or re-prepare the rerun');
+          }
           console.log(`  ↷ Skipping (condition: ${phase.condition.input_field} !== ${phase.condition.equals})`);
           await this.logExecutionEvent('phase_skipped', {
             workflow_run_id: this.runtime.workflowRunId,
@@ -874,6 +948,11 @@ export class WorkflowExecutor {
       // ritual). Logged like a condition skip so proof still sees the phase
       // as accounted for; the reason distinguishes the two.
       if (phase.lite_skip && this.isLiteFastTrack()) {
+        if (rerunRequest?.phase_id === phase.id) {
+          this.fail(phase, 'rerun_phase_skipped',
+            `rerun of phase "${phase.id}" cannot run on the lite fast track; `
+            + 'run full track or re-prepare the rerun');
+        }
         console.log(`  ↷ Skipping (lite fast track: phase "${phase.id}" is spec ritual)`);
         await this.logExecutionEvent('phase_skipped', {
           workflow_run_id: this.runtime.workflowRunId,
@@ -1035,6 +1114,18 @@ export class WorkflowExecutor {
         .map((atomRef) => atomRef.id);
       let ceremonyBookkeepingApplied = false;
       for (const atomRef of atomsToRun) {
+        // M22 slice 14 (#281): slice 13 made a stale rerun fail
+        // loud; a rerun whose target atom is skip-filtered
+        // (lite/ceremony) still completed the phase with zero
+        // atoms and cleared the rerun as if it had run.
+        if (rerunRequest?.phase_id === phase.id && rerunRequest?.atom_id === atomRef.id
+          && ((atomRef.lite_skip && this.isLiteFastTrack())
+            || ceremonySkippedIds.includes(atomRef.id))) {
+          this.fail(phase, 'rerun_atom_skipped',
+            `rerun atom "${atomRef.id}" in phase "${phase.id}" would be skipped `
+            + '(lite fast track or local-only ceremony); restore the remote '
+            + 'ceremony / full track, or re-prepare the rerun');
+        }
         if (atomRef.lite_skip && this.isLiteFastTrack()) {
           console.log(`  ↷ Skipping atom (lite fast track): ${atomRef.id}`);
           await this.logExecutionEvent('atom_skipped', {
@@ -1393,7 +1484,7 @@ export class WorkflowExecutor {
           const trimmed = candidate.trim();
           if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
             || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-            try { return noteCandidate(JSON.parse(trimmed)); } catch { return null; }
+            try { return noteCandidate(parseJsonLoose(trimmed)); } catch { return null; }
           }
           return null;
         }
@@ -1418,7 +1509,7 @@ export class WorkflowExecutor {
       const maxCandidateTurns = () => Math.max(0,
         ...turnCandidates.map((c) => extractTokenUsage(c)?.turns || 0));
       try {
-        const whole = JSON.parse(stdout.trim());
+        const whole = parseJsonLoose(stdout.trim());
         const noted = noteCandidate(whole);
         if (noted) parsed = (whole && typeof whole === 'object' && !Array.isArray(whole)) ? whole : noted;
       } catch {
@@ -1432,7 +1523,7 @@ export class WorkflowExecutor {
         const floor = Math.max(0, lines.length - 5000);
         for (let i = lines.length - 1; i >= floor; i -= 1) {
           try {
-            const candidate = noteCandidate(JSON.parse(lines[i].trim()));
+            const candidate = noteCandidate(parseJsonLoose(lines[i].trim()));
             if (candidate && Object.keys(parsed).length === 0) parsed = candidate;
           } catch { /* keep scanning upward */ }
         }
@@ -1456,7 +1547,7 @@ export class WorkflowExecutor {
               if (attempts > 2000) break outer;
               try {
                 const candidate = noteCandidate(
-                  JSON.parse(lines.slice(start, end + 1).join('\n')));
+                  parseJsonLoose(lines.slice(start, end + 1).join('\n')));
                 if (candidate) {
                   if (Object.keys(parsed).length === 0) parsed = candidate;
                   break outer;
@@ -1474,14 +1565,14 @@ export class WorkflowExecutor {
       if (stderr.trim()) {
         let stderrParsed = false;
         try {
-          noteCandidate(JSON.parse(stderr.trim()));
+          noteCandidate(parseJsonLoose(stderr.trim()));
           stderrParsed = true;
         } catch { /* scan lines/blocks below */ }
         if (!stderrParsed) {
           const lines = stderr.trim().split('\n');
           const floor = Math.max(0, lines.length - 5000);
           for (let i = lines.length - 1; i >= floor; i -= 1) {
-            try { noteCandidate(JSON.parse(lines[i].trim())); } catch { /* keep scanning */ }
+            try { noteCandidate(parseJsonLoose(lines[i].trim())); } catch { /* keep scanning */ }
           }
           let attempts = 0;
           outerStderr: for (let start = lines.length - 1; start >= floor; start -= 1) {
@@ -1491,7 +1582,7 @@ export class WorkflowExecutor {
               attempts += 1;
               if (attempts > 2000) break outerStderr;
               try {
-                if (noteCandidate(JSON.parse(lines.slice(start, end + 1).join('\n')))) break outerStderr;
+                if (noteCandidate(parseJsonLoose(lines.slice(start, end + 1).join('\n')))) break outerStderr;
               } catch { /* not a JSON block; keep scanning */ }
             }
           }
@@ -1771,8 +1862,15 @@ export class WorkflowExecutor {
         for (const art of artifacts) {
           if (art.optional) continue;
           const artPath = this.resolveArtifactPath(art.path);
-          if (!existsSync(artPath)) {
+          if (!this.artifactInsideProject(artPath)) {
+            missing.push(`${artPath} (outside project)`);
+          } else if (!existsSync(artPath)) {
             missing.push(artPath);
+          } else if (!statSync(artPath).isFile()) {
+            // M22 slice 14 (#281): a directory's stat size is
+            // typically >= 5, so an empty directory named like the
+            // artifact passed verification with no evidence in it.
+            missing.push(`${artPath} (not a file)`);
           } else if (statSync(artPath).size < 5) {
             missing.push(`${artPath} (too small)`);
           }
@@ -1985,6 +2083,31 @@ export class WorkflowExecutor {
                 Math.max(sanitize(fromState[phaseId]), sanitize(mirror[phaseId])));
             }
             parsed.phase_attempts = merged;
+          }
+          // M22 slice 14 (#281): counters max-merge against the
+          // mirror but the resume position never did — hand-editing
+          // last_completed_phase in the state file alone (plan2 ->
+          // verify) skipped execute+verify and completed the
+          // workflow while the mirror still said plan2. saveState
+          // writes state then mirror in one call, so a crash can
+          // legitimately leave the state one phase ahead; more
+          // than that is not a crash, clamp to the mirror.
+          const status = this.readChangeStatus();
+          if (status && (!status.change_id || sameChangeId(status.change_id, this.changeId))
+            && status.phase_attempts && typeof status.phase_attempts === 'object') {
+            const order = this.phases.map((phase) => phase.id);
+            const stateIdx = order.indexOf(parsed.last_completed_phase);
+            const mirrorIdx = order.indexOf(status.last_completed_phase);
+            if (stateIdx > mirrorIdx + 1) {
+              console.warn(
+                `  ⚠ resume position ${JSON.stringify(parsed.last_completed_phase)} is ahead of `
+                + `the status mirror (${JSON.stringify(status.last_completed_phase ?? null)}); `
+                + 'clamping to the mirror');
+              parsed.last_completed_phase = status.last_completed_phase ?? null;
+              if (Array.isArray(status.completed_phases)) {
+                parsed.completed_phases = status.completed_phases;
+              }
+            }
           }
         }
         return parsed;
@@ -2296,7 +2419,11 @@ export class WorkflowExecutor {
   // check or the ledger. Convert the throw into a failed atom
   // result carrying that usage; cancellation still propagates.
   thrownAtomOutput(error) {
-    if (error?.name === 'AbortError' || this.abortSignal?.aborted) throw error;
+    // M22 slice 14 (#281): only a real abort propagates — an atom
+    // throwing an error merely *named* AbortError (signal not
+    // aborted) escaped run() raw past on_fail and the cost row,
+    // and a throwing name getter crashed the conversion itself.
+    if (this.abortSignal?.aborted) throw error;
     const usage = (error && typeof error === 'object')
       ? extractTokenUsage(error)
       : null;
@@ -2340,6 +2467,15 @@ export class WorkflowExecutor {
     return resolve(this.projectRoot, resolved);
   }
 
+  // M22 slice 14 (#281): artifact evidence must live inside the
+  // project — a template resolving outside (../../etc/hosts, or an
+  // ${input.*} value carrying ../) passed artifact-verify on any
+  // existing system file.
+  artifactInsideProject(artPath) {
+    const rel = relative(resolve(this.projectRoot), artPath);
+    return rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel);
+  }
+
   ensureNotAborted() {
     if (this.abortSignal?.aborted) {
       const error = new Error('Workflow execution canceled');
@@ -2377,12 +2513,19 @@ export class WorkflowExecutor {
       if (['accept', 'accepted', 'pass', 'passed', 'completed', 'ready', 'active'].includes(normalized)) {
         return { ok: true, verdict: 'pass', source: artPath };
       }
-      if (['reject', 'rejected', 'fail', 'failed', 'blocked'].includes(normalized)) {
+      // M22 slice 14 (#281): error/timeout/cancelled verdicts fell
+      // through to the rationale fallback, so {status:'error',
+      // summary:'it broke'} passed the judge gate.
+      if (['reject', 'rejected', 'fail', 'failed', 'blocked', 'error',
+        'timeout', 'timed_out', 'cancelled', 'canceled', 'aborted'].includes(normalized)) {
         return { ok: false, verdict: 'fail', source: artPath };
       }
       if (['needs_human', 'pending_human'].includes(normalized)) {
         return { ok: false, verdict: 'needs_human', source: artPath };
       }
+      // An explicit but unrecognized verdict is not evidence of a
+      // pass — do not let a rationale/summary override it.
+      return { ok: false, verdict: 'needs_human', source: artPath };
     }
 
     const rationale = payload.team_run?.verdict?.rationale || payload.summary || '';
@@ -2411,9 +2554,17 @@ export class WorkflowExecutor {
       }
     }
 
+    // M22 slice 14 (#281): an existing but unreadable/empty/{}
+    // artifact used to default the judge gate to pass — existence
+    // is not a verdict. No derivable verdict means needs_human.
     const existing = uniqueCandidates.find((artPath) => existsSync(artPath));
     if (existing) {
-      return { ok: true, verdict: 'pass', source: existing, message: 'Artifact exists; defaulting heavy judge to pass.' };
+      return {
+        ok: false,
+        verdict: 'needs_human',
+        source: existing,
+        message: `Artifact ${existing} carries no derivable judge verdict`,
+      };
     }
 
     return {
@@ -2443,12 +2594,44 @@ export class WorkflowExecutor {
 
   checkPreconditions(preconditions) {
     for (const pre of preconditions) {
-      if (pre.phase_artifact) {
-        const artPath = this.resolveArtifactPath(pre.phase_artifact);
-        if (pre.predicate === 'exists' && !existsSync(artPath)) {
-          console.error(`  Precondition failed: ${artPath} does not exist`);
+      // M22 slice 14 (#281): only 'exists' was implemented — the
+      // schema-valid nonempty/equals/truthy predicates (and any
+      // unknown predicate, or a missing phase_artifact) silently
+      // passed, so the precondition gated nothing.
+      if (!pre.phase_artifact) {
+        console.error('  Precondition failed: missing phase_artifact');
+        return false;
+      }
+      const artPath = this.resolveArtifactPath(pre.phase_artifact);
+      const predicate = pre.predicate || 'exists';
+      if (!['exists', 'nonempty', 'equals', 'truthy'].includes(predicate)) {
+        console.error(`  Precondition failed: unknown predicate ${JSON.stringify(predicate)}`);
+        return false;
+      }
+      if (!this.artifactInsideProject(artPath) || !existsSync(artPath)
+        || !statSync(artPath).isFile()) {
+        console.error(`  Precondition failed: ${artPath} does not exist`);
+        return false;
+      }
+      if (predicate === 'exists') continue;
+      const raw = readFileSync(artPath, 'utf8');
+      if (predicate === 'nonempty') {
+        if (!raw.trim()) {
+          console.error(`  Precondition failed: ${artPath} is empty`);
           return false;
         }
+        continue;
+      }
+      let value;
+      try { value = JSON.parse(raw); } catch { value = raw.trim(); }
+      if (predicate === 'truthy' && !value) {
+        console.error(`  Precondition failed: ${artPath} is not truthy`);
+        return false;
+      }
+      if (predicate === 'equals'
+        && JSON.stringify(value) !== JSON.stringify(pre.value)) {
+        console.error(`  Precondition failed: ${artPath} does not equal ${JSON.stringify(pre.value)}`);
+        return false;
       }
     }
     return true;
