@@ -25,16 +25,22 @@ const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'tokens_total', 'tokens', 'to
 // outputTokenCount / cacheReadInputTokenCount /
 // cacheWriteInputTokenCount) and Gemini thoughtsTokenCount dropped
 // like a missing report, same alias hole as slice 13.
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'inputTokenCount'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'outputTokenCount', 'thoughtsTokenCount', 'reasoning_tokens'];
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'inputTokenCount', 'prompt_eval_count'];
+// M22 slice 15 (#283): Ollama eval_count, Gemini completionTokenCount,
+// Vercel reasoningTokens and thinking_tokens dropped the same way.
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'outputTokenCount', 'thoughtsTokenCount', 'reasoning_tokens', 'eval_count', 'completionTokenCount', 'reasoningTokens', 'thinking_tokens'];
 // M22 slice 10 (#273): num_turns is the Claude Agent SDK result
 // field; total_turns / turns_used / numTurns are the same report
 // under other SDK spellings. Missing them dropped the report.
 // M22 slice 14 (#281): steps / iterations / api_calls are the same
 // count under agent-framework spellings.
-const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used', 'steps', 'step_count', 'iterations', 'api_calls', 'request_count', 'num_requests'];
-const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount', 'cacheReadInputTokenCount', 'cached_tokens'];
-const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens', 'cacheWriteInputTokenCount'];
+// M22 slice 15 (#283): OpenAI Agents usage.requests, CrewAI
+// successful_requests, stepCount/num_steps/rounds are the same count.
+const TURNS_KEYS = ['turns', 'turn_count', 'turnCount', 'num_turns', 'numTurns', 'total_turns', 'turns_used', 'steps', 'step_count', 'stepCount', 'num_steps', 'iterations', 'api_calls', 'request_count', 'num_requests', 'requests', 'successful_requests', 'rounds'];
+// M22 slice 15 (#283): Bedrock JS cacheReadInputTokens, Vercel
+// cachedInputTokens/cacheReadTokens, DeepSeek prompt_cache_hit_tokens.
+const CACHE_READ_KEYS = ['cache_read', 'cacheRead', 'cache_read_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cachedContentTokenCount', 'cacheReadInputTokenCount', 'cached_tokens', 'cacheReadInputTokens', 'cachedInputTokens', 'cacheReadTokens', 'prompt_cache_hit_tokens'];
+const CACHE_WRITE_KEYS = ['cache_write', 'cacheWrite', 'cache_write_tokens', 'cache_creation_input_tokens', 'cacheWriteInputTokenCount', 'cacheWriteInputTokens', 'cacheWriteTokens'];
 
 // M22 slice 4 (#261): only real numbers and plain numeric strings
 // count. Number() coercion turned '' into 0, true into 1 and [99]
@@ -62,13 +68,21 @@ function pickValue(source, key) {
       ? Number(raw > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : raw)
       : null;
   }
+  // M22 slice 15 (#283): the string 'Infinity' dropped while the
+  // number and '1e400' read huge; a finite 1e308 entered uncapped
+  // and overflowed the ledger to null on accumulation.
+  if (typeof raw === 'string' && /^[+]?Infinity$/.test(raw.trim())) {
+    return Number.MAX_SAFE_INTEGER;
+  }
   const value = typeof raw === 'number'
     ? raw
     : (typeof raw === 'string'
       && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
       ? Number(raw.trim()) : NaN);
   if (value === Infinity) return Number.MAX_SAFE_INTEGER;
-  return Number.isFinite(value) && value >= 0 ? value : null;
+  return Number.isFinite(value) && value >= 0
+    ? Math.min(value, Number.MAX_SAFE_INTEGER)
+    : null;
 }
 
 function pickTurnsValue(source, key) {
@@ -116,30 +130,47 @@ export function extractTokenUsage(result) {
   // nested one level deeper dropped the report the same way.
   const flatten = (value, depth = 0) => {
     if (Array.isArray(value)) {
-      return depth >= 4 ? [] : value.flatMap((entry) => flatten(entry, depth + 1));
+      return depth >= 8 ? [] : value.flatMap((entry) => flatten(entry, depth + 1));
     }
     return value && typeof value === 'object' ? [value] : [];
   };
   const safeField = (obj, key) => {
     try { return obj?.[key]; } catch { return undefined; }
   };
+  // M22 slice 15 (#283): a usage container carried as a JSON string
+  // (usage: '{"turns":99}') dropped its whole report.
+  const flattenParsed = (value) => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try { return flatten(JSON.parse(trimmed)); } catch { return []; }
+      }
+      return [];
+    }
+    return flatten(value);
+  };
   // M22 slice 13 (#279): LangChain usage_metadata, Gemini
   // usageMetadata and tokenUsage containers dropped their whole
   // report — same container-alias hole as slice 10's turns keys.
   const containers = [
     ...flatten(result),
-    ...flatten(safeField(result, 'usage')),
-    ...flatten(safeField(result, 'token_usage')),
-    ...flatten(safeField(result, 'usage_metadata')),
-    ...flatten(safeField(result, 'usageMetadata')),
-    ...flatten(safeField(result, 'tokenUsage')),
-    ...flatten(safeField(result, 'metrics')),
+    ...flattenParsed(safeField(result, 'usage')),
+    ...flattenParsed(safeField(result, 'token_usage')),
+    ...flattenParsed(safeField(result, 'usage_metadata')),
+    ...flattenParsed(safeField(result, 'usageMetadata')),
+    ...flattenParsed(safeField(result, 'tokenUsage')),
+    ...flattenParsed(safeField(result, 'metrics')),
+    // M22 slice 15 (#283): CrewAI usage_metrics, LangChain
+    // response_metadata and llm_output.token_usage containers.
+    ...flattenParsed(safeField(result, 'usage_metrics')),
+    ...flattenParsed(safeField(result, 'response_metadata')),
+    ...flattenParsed(safeField(safeField(result, 'llm_output'), 'token_usage')),
   ];
   // M22 slice 14 (#281): OpenAI nests the cache count one level
   // down (usage.prompt_tokens_details.cached_tokens) — the details
   // objects are usage-shaped containers too.
   for (const container of [...containers]) {
-    for (const key of ['prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details']) {
+    for (const key of ['prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details', 'billed_units', 'inputTokenDetails', 'outputTokenDetails']) {
       containers.push(...flatten(safeField(container, key)));
     }
   }
@@ -155,7 +186,7 @@ export function extractTokenUsage(result) {
     if (depth > 4) return;
     for (const entry of flatten(value)) {
       turnContainers.push(entry);
-      for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output']) {
+      for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output', 'response_metadata', 'usage_metrics']) {
         const nested = safeField(entry, key);
         if (nested && typeof nested === 'object') walkWrappers(nested, depth + 1);
       }
@@ -164,7 +195,7 @@ export function extractTokenUsage(result) {
   // M22 slice 13 (#279): meta / metadata / response / stats
   // wrappers hid turns the same way data/result did (slice 9).
   // M22 slice 14 (#281): payload / body / output wrappers too.
-  for (const key of ['data', 'result', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output']) {
+  for (const key of ['data', 'result', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output', 'response_metadata', 'usage_metrics']) {
     walkWrappers(safeField(result, key), 0);
   }
   // M22 slice 4 (#261): merge across containers. Returning the
