@@ -14,7 +14,7 @@ import { persistSyntheticPhaseRun, defaultVerdictForPhase } from '../../agent_te
 import { createAgentEventSink } from '../agent-stream.js';
 import { resolveChangePath, writeJsonFile, writeTextFile } from '../change-artifacts.js';
 import { isValidIdSegment } from '../id-segment.js';
-import { assertStateDirNotSymlink } from '../run-lock.js';
+import { assertNotSymlink, assertStateDirNotSymlink } from '../run-lock.js';
 
 const ROOT = resolve(import.meta.dirname, '..', '..', '..');
 const DEFAULT_CODEX_MODEL = 'gpt-5.4';
@@ -60,12 +60,20 @@ export default async function agentInvoke(args, context) {
       error: `invalid phase/atom id for task file: ${JSON.stringify(phase?.id)}/${JSON.stringify(atomId)}`,
     };
   }
+  const taskDir = resolve(projectRoot, '.as-xflow', 'pending-tasks');
+  const taskId = `${phase.id}.${taskPackage.atom_id}`;
+  const taskFile = resolve(taskDir, `${taskId}.json`);
+  const promptFile = resolve(taskDir, `${taskId}.prompt.md`);
   try {
     assertStateDirNotSymlink(projectRoot);
-    const pendingTasks = resolve(projectRoot, '.as-xflow', 'pending-tasks');
-    if (lstatSync(pendingTasks).isSymbolicLink()) {
-      throw new Error(`pending-tasks dir is a symlink, refusing to follow it: ${pendingTasks}`);
+    if (lstatSync(taskDir).isSymbolicLink()) {
+      throw new Error(`pending-tasks dir is a symlink, refusing to follow it: ${taskDir}`);
     }
+    // M22 slice 18 (#289): slice 17 checked the pending-tasks dir
+    // but not the task/prompt files themselves — pre-planted
+    // symlinks wrote the task package outside the project.
+    assertNotSymlink(taskFile, 'pending task file');
+    assertNotSymlink(promptFile, 'pending task prompt file');
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       return {
@@ -77,11 +85,7 @@ export default async function agentInvoke(args, context) {
       };
     }
   }
-  const taskDir = resolve(projectRoot, '.as-xflow', 'pending-tasks');
   mkdirSync(taskDir, { recursive: true });
-  const taskId = `${phase.id}.${taskPackage.atom_id}`;
-  const taskFile = resolve(taskDir, `${taskId}.json`);
-  const promptFile = resolve(taskDir, `${taskId}.prompt.md`);
   writeFileSync(taskFile, JSON.stringify(taskPackage, null, 2));
   writeFileSync(promptFile, promptText);
 

@@ -9,6 +9,7 @@
  */
 import { open, stat } from 'node:fs/promises';
 import { resolveExecutionLogPath } from './execution-log.js';
+import { statePathHasSymlink } from './run-lock.js';
 
 export const DEFAULT_TAIL_LIMIT = 200;
 export const MAX_TAIL_READ_BYTES = 4 * 1024 * 1024;
@@ -16,6 +17,8 @@ const OVERSCAN_BYTES = 64 * 1024;
 const MAX_OVERSCAN_BYTES = 64 * 1024 * 1024;
 
 export async function readExecutionLogSize(projectRoot = process.cwd()) {
+  // M22 slice 18 (#289): never tail a symlinked log outside.
+  if (statePathHasSymlink(projectRoot, ['logs', 'execution.ndjson'])) return 0;
   try {
     return (await stat(resolveExecutionLogPath(projectRoot))).size;
   } catch {

@@ -167,7 +167,7 @@ import { addTokenUsage, buildPhaseCostReport, emptyTokenUsage, extractTokenUsage
 import { createConcurrencyPolicy } from './concurrency-policy.js';
 import { buildWorkflowManifest } from './workflow-integrity.js';
 import { isValidIdSegment, foldIdSegment } from './id-segment.js';
-import { assertStateDirNotSymlink } from './run-lock.js';
+import { assertNotSymlink, assertStateDirNotSymlink, assertStatePathNotSymlink, isSymlinkPath } from './run-lock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -214,6 +214,10 @@ export function isFailedOk(value) {
   if (typeof value === 'symbol' || typeof value === 'function') return true;
   if (typeof value !== 'string') return false;
   const text = value.trim().toLowerCase();
+  // M22 slice 18 (#289): an empty ok and the human-gate pending
+  // words are not verdicts of success — {ok:''} / {ok:'pending_human'}
+  // completed the phase while the same words failed as status.
+  if (!text) return true;
   // M22 slice 15 (#283): ok:'failure'/'rejected'/'0.0'/'-1' passed
   // while the same words/numbers failed as status/number forms.
   if (/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(text)) {
@@ -221,7 +225,8 @@ export function isFailedOk(value) {
   }
   return ['false', '0', 'no', 'off', 'fail', 'failed', 'failure', 'error',
     'rejected', 'reject', 'blocked', 'timeout', 'timed_out', 'cancelled',
-    'canceled', 'aborted', 'incomplete', 'denied'].includes(text);
+    'canceled', 'aborted', 'incomplete', 'denied',
+    'pending', 'pending_human', 'needs_human'].includes(text);
 }
 
 // M22 slice 13 (#279): a JS atom result field read must not throw
@@ -472,13 +477,27 @@ export function normalizeAtomOutput(output, depth = 0) {
     }
     if (isFailedOk(output)) return { ok: false, value: output };
   }
-  if (output instanceof Error) {
+  // M22 slice 18 (#289): a revoked-proxy result threw out of
+  // instanceof/Array.isArray and escaped run() raw instead of
+  // converting to a failed atom like other malformed results.
+  let isError = false;
+  try { isError = output instanceof Error; } catch {
+    return { ok: false, error: 'unreadable atom result' };
+  }
+  if (isError) {
     return { ok: false, error: output.message || String(output) };
   }
-  if (output === false || output === 0 || output === null) {
+  // M22 slice 18 (#289): bare NaN passed as success while
+  // isFailedOk(NaN) fails — the slice-15 bare-scalar reading.
+  if (output === false || output === 0 || output === null
+    || (typeof output === 'number' && Number.isNaN(output))) {
     return { ok: false, value: output };
   }
-  if (Array.isArray(output)) {
+  let outputIsArray = false;
+  try { outputIsArray = Array.isArray(output); } catch {
+    return { ok: false, error: 'unreadable atom result' };
+  }
+  if (outputIsArray) {
     // M22 slice 12 (#277): carry the full usage, not just turns —
     // a JS array report's token fields were dropped while python
     // candidates merge them (slice 11).
@@ -692,6 +711,9 @@ export class WorkflowExecutor {
 
   readChangeStatus() {
     if (!this.changeStatusFile || !existsSync(this.changeStatusFile)) return null;
+    // M22 slice 18 (#289): a symlinked status.json (or change dir)
+    // fed forged mirror counters from outside the project.
+    if (isSymlinkPath(this.changeStatusFile) || isSymlinkPath(dirname(this.changeStatusFile))) return null;
     try {
       const parsed = JSON.parse(readFileSync(this.changeStatusFile, 'utf8'));
       return parsed && typeof parsed === 'object' ? parsed : null;
@@ -838,6 +860,10 @@ export class WorkflowExecutor {
   // Best-effort by design — accounting must never fail the run itself.
   persistCostReport(report) {
     try {
+      // M22 slice 18 (#289): pre-planted phase-cost symlinks
+      // overwrote/appended files outside the project.
+      assertStatePathNotSymlink(this.projectRoot, ['phase-cost.json']);
+      assertStatePathNotSymlink(this.projectRoot, ['phase-cost-ledger.jsonl']);
       const dir = resolve(this.projectRoot, '.as-xflow');
       mkdirSync(dir, { recursive: true });
       writeFileSync(resolve(dir, 'phase-cost.json'), JSON.stringify(report, null, 2));
@@ -2248,6 +2274,14 @@ export class WorkflowExecutor {
   // ─── State management ─────────────────────────────────────────────────────
 
   loadState() {
+    // M22 slice 18 (#289): a symlinked state file read forged
+    // phase_attempts from outside; a symlinked status mirror /
+    // change dir did the same for the mirror counters.
+    assertStatePathNotSymlink(this.projectRoot, ['workflow-state.json']);
+    if (this.changeStatusFile) {
+      assertNotSymlink(dirname(this.changeStatusFile), 'change dir');
+      assertNotSymlink(this.changeStatusFile, 'status mirror');
+    }
     if (existsSync(this.stateFile)) {
       let parsed;
       try {
@@ -2514,6 +2548,13 @@ export class WorkflowExecutor {
   }
 
   saveState(state) {
+    // M22 slice 18 (#289): never write state/mirror through a
+    // symlinked change dir or state path (see loadState).
+    assertStatePathNotSymlink(this.projectRoot, ['workflow-state.json']);
+    if (this.changeStatusFile) {
+      assertNotSymlink(dirname(this.changeStatusFile), 'change dir');
+      assertNotSymlink(this.changeStatusFile, 'status mirror');
+    }
     const payload = { ...state, updated_at: new Date().toISOString() };
     // M22 slice 7 (#267): stamp the change attribution when the
     // loaded state carried none, so the counters on disk are never

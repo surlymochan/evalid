@@ -50,3 +50,45 @@ export function assertStateDirNotSymlink(projectRoot = process.cwd()) {
     if (error?.code !== 'ENOENT') throw error;
   }
 }
+
+// M22 slice 18 (#289): slice 17 refused a symlinked .as-xflow, but
+// individual components under it (pending-gates/, logs/,
+// workflow-state.json, phase-cost*.jsonl, pending-tasks files) could
+// still be pre-planted symlinks — rerun prep deleted, the cost
+// ledger appended, the execution log appended and the budget
+// counters read from files outside the project while the state-dir
+// check passed. Refuse a symlink at any existing component of a
+// state path, not just the top dir.
+export function isSymlinkPath(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+export function assertNotSymlink(path, label = 'path') {
+  if (isSymlinkPath(path)) {
+    throw new Error(`${label} is a symlink, refusing to follow it: ${path}`);
+  }
+}
+
+export function statePathHasSymlink(projectRoot = process.cwd(), segments = []) {
+  let current = resolve(projectRoot, '.as-xflow');
+  if (isSymlinkPath(current)) return true;
+  for (const segment of segments) {
+    current = resolve(current, segment);
+    if (isSymlinkPath(current)) return true;
+  }
+  return false;
+}
+
+export function assertStatePathNotSymlink(projectRoot = process.cwd(), segments = []) {
+  let current = resolve(projectRoot, '.as-xflow');
+  assertNotSymlink(current, 'workflow state dir');
+  for (const segment of segments) {
+    current = resolve(current, segment);
+    assertNotSymlink(current, 'workflow state path');
+  }
+  return current;
+}

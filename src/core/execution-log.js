@@ -2,6 +2,7 @@ import { appendFile, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { buildLogEntryHash, validateExecutionLogChain } from './workflow-integrity.js';
+import { assertStatePathNotSymlink, statePathHasSymlink } from './run-lock.js';
 
 const TAIL_WINDOW_BYTES = 16_384;
 
@@ -21,6 +22,13 @@ export function resolveExecutionLogPath(projectRoot = process.cwd()) {
   return resolve(projectRoot, '.as-xflow', 'logs', 'execution.ndjson');
 }
 
+// M22 slice 18 (#289): a symlinked logs dir or execution.ndjson
+// appended the hash-chained evidence log outside the project (and
+// read forged entries back) while the .as-xflow check passed.
+function assertLogPathNotSymlink(projectRoot) {
+  assertStatePathNotSymlink(projectRoot, ['logs', 'execution.ndjson']);
+}
+
 export async function appendExecutionLog(projectRoot, entry = {}) {
   const append = appendQueue.then(
     () => appendExecutionLogUnlocked(projectRoot, entry),
@@ -31,6 +39,7 @@ export async function appendExecutionLog(projectRoot, entry = {}) {
 }
 
 async function appendExecutionLogUnlocked(projectRoot, entry = {}) {
+  assertLogPathNotSymlink(projectRoot);
   const file = resolveExecutionLogPath(projectRoot);
   await mkdir(dirname(file), { recursive: true });
   const tail = await readTailState(file);
@@ -49,6 +58,7 @@ async function appendExecutionLogUnlocked(projectRoot, entry = {}) {
 }
 
 export function appendExecutionLogSync(projectRoot, entry = {}) {
+  assertLogPathNotSymlink(projectRoot);
   const file = resolveExecutionLogPath(projectRoot);
   mkdirSync(dirname(file), { recursive: true });
   const tail = readTailStateSync(file);
@@ -66,6 +76,10 @@ export function appendExecutionLogSync(projectRoot, entry = {}) {
 
 export async function readExecutionLog(projectRoot, options = {}) {
   const file = resolveExecutionLogPath(projectRoot);
+  if (statePathHasSymlink(projectRoot, ['logs', 'execution.ndjson'])) {
+    return { file, entries: [], entries_chronological: [],
+      chain: { ok: false, issues: [{ kind: 'log_symlink', file }], entries_checked: 0 } };
+  }
   const limit = Math.max(1, Number(options.limit || 20));
 
   try {
