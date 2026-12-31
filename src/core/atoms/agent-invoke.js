@@ -6,13 +6,15 @@
  *
  * Returns { ok, status, task_file } for workflow state tracking.
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { persistSyntheticPhaseRun, defaultVerdictForPhase } from '../../agent_team/common.js';
 import { createAgentEventSink } from '../agent-stream.js';
 import { resolveChangePath, writeJsonFile, writeTextFile } from '../change-artifacts.js';
+import { isValidIdSegment } from '../id-segment.js';
+import { assertStateDirNotSymlink } from '../run-lock.js';
 
 const ROOT = resolve(import.meta.dirname, '..', '..', '..');
 const DEFAULT_CODEX_MODEL = 'gpt-5.4';
@@ -44,6 +46,37 @@ export default async function agentInvoke(args, context) {
     created_at: new Date().toISOString(),
   };
 
+  // M22 slice 17 (#287): phase/atom ids become the task file name
+  // — a traversal id wrote task/prompt files outside
+  // pending-tasks/, and a symlinked state dir redirected them
+  // outside the project (executor validates too; direct atom
+  // invocation gets the same reading).
+  if (!isValidIdSegment(phase?.id) || !isValidIdSegment(atomId)) {
+    return {
+      ok: false,
+      status: 'invalid_atom_id',
+      adapter: adapterResolution.adapter,
+      adapter_reason: adapterResolution.reason || null,
+      error: `invalid phase/atom id for task file: ${JSON.stringify(phase?.id)}/${JSON.stringify(atomId)}`,
+    };
+  }
+  try {
+    assertStateDirNotSymlink(projectRoot);
+    const pendingTasks = resolve(projectRoot, '.as-xflow', 'pending-tasks');
+    if (lstatSync(pendingTasks).isSymbolicLink()) {
+      throw new Error(`pending-tasks dir is a symlink, refusing to follow it: ${pendingTasks}`);
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      return {
+        ok: false,
+        status: 'state_dir_symlink',
+        adapter: adapterResolution.adapter,
+        adapter_reason: adapterResolution.reason || null,
+        error: error?.message || String(error),
+      };
+    }
+  }
   const taskDir = resolve(projectRoot, '.as-xflow', 'pending-tasks');
   mkdirSync(taskDir, { recursive: true });
   const taskId = `${phase.id}.${taskPackage.atom_id}`;
@@ -70,9 +103,12 @@ export default async function agentInvoke(args, context) {
     };
   }
   const timeoutMs = resolveAgentTimeoutMs(agentCfg, adapterResolution.adapter);
-  const killAfterMs = agentCfg.kill_after_ms || 2_000;
-  const retries = agentCfg.retries || 0;
-  const retryDelayMs = agentCfg.retry_delay_ms || 0;
+  const killAfterMs = sanitizeAgentMs(agentCfg.kill_after_ms, 2_000);
+  // M22 slice 17 (#287): retries was read raw — Infinity or a huge
+  // registry value retried a failing (turn-burning) agent without
+  // bound, exactly what the phase budget exists to stop.
+  const retries = sanitizeAgentRetries(agentCfg.retries);
+  const retryDelayMs = sanitizeAgentMs(agentCfg.retry_delay_ms, 0);
   if (adapterResolution.adapter === 'codex_cli') {
     const result = await runWithRetry('codex', runCodexExec, promptText, {
       cwd: projectRoot,
@@ -361,11 +397,60 @@ function artifactChanged(filePath, baseline) {
 // A fresh artifact that explicitly reports failure is not a pass:
 // {ok:false} early-exited with code forced to 0.
 function artifactReportsFailure(artifact) {
-  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) return false;
-  if (artifact.ok === false || artifact.passed === false || artifact.success === false) return true;
-  const verdict = artifact.verdict?.status || artifact.verdict || artifact.status;
-  return typeof verdict === 'string'
-    && ['fail', 'failed', 'failure', 'error', 'rejected', 'blocked'].includes(verdict.trim().toLowerCase());
+  // M22 slice 17 (#287): only ok/passed/success === false and six
+  // verdict words counted — a fresh {"ok":"false"}, {"error":...},
+  // bare false, [{ok:false}] or {"status":"needs_human"} artifact
+  // early-exited / timeout-recovered as a pass. Same verdict
+  // reading as the executor's atom-result synonyms.
+  if (artifact === false || artifact === 0 || artifact === null) return true;
+  if (typeof artifact === 'string') {
+    return ['false', 'fail', 'failed', 'failure', 'error', 'rejected', 'blocked']
+      .includes(artifact.trim().toLowerCase());
+  }
+  if (Array.isArray(artifact)) return artifact.some((entry) => artifactReportsFailure(entry));
+  if (!artifact || typeof artifact !== 'object') return false;
+  const failedValue = (value) => value === false || value === 0 || value === null
+    || (typeof value === 'number' && !(value > 0))
+    || (typeof value === 'string' && ['false', '0', 'no', 'off', 'fail', 'failed',
+      'failure', 'error', 'rejected', 'reject', 'blocked', 'timeout', 'timed_out',
+      'cancelled', 'canceled', 'aborted', 'incomplete', 'denied']
+      .includes(value.trim().toLowerCase()));
+  for (const key of ['ok', 'passed', 'success', 'all_passed']) {
+    if (artifact[key] !== undefined && failedValue(artifact[key])) return true;
+  }
+  for (const key of ['failed', 'failure', 'timed_out', 'timeout', 'cancelled',
+    'canceled', 'aborted', 'is_error']) {
+    const value = artifact[key];
+    if (value === true || value === 1
+      || (typeof value === 'string' && ['true', 'yes'].includes(value.trim().toLowerCase()))) {
+      return true;
+    }
+  }
+  for (const key of ['exit_code', 'exitCode', 'returncode', 'return_code', 'code']) {
+    const value = artifact[key];
+    if (typeof value === 'number' && value !== 0) return true;
+    if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())
+      && Number(value.trim()) !== 0) return true;
+  }
+  if (typeof artifact.signal === 'string' && artifact.signal.trim()) return true;
+  if (typeof artifact.subtype === 'string'
+    && artifact.subtype.trim().toLowerCase().startsWith('error')) return true;
+  if (typeof artifact.error === 'string' && artifact.error.trim()) return true;
+  if (artifact.error && typeof artifact.error === 'object'
+    && typeof artifact.error.message === 'string' && artifact.error.message.trim()) return true;
+  if (Array.isArray(artifact.errors) && artifact.errors.length > 0) return true;
+  if (typeof artifact.errors === 'string' && artifact.errors.trim()) return true;
+  for (const key of ['status', 'verdict', 'state', 'outcome']) {
+    const raw = artifact[key];
+    const value = raw && typeof raw === 'object' ? raw.status : raw;
+    if (value === false || value === 0) return true;
+    if (typeof value === 'string'
+      && ['fail', 'failed', 'failure', 'error', 'errored', 'rejected', 'reject',
+        'blocked', 'timeout', 'timed_out', 'cancelled', 'canceled', 'aborted',
+        'incomplete', 'denied', 'needs_human', 'pending_human', 'pending']
+        .includes(value.trim().toLowerCase())) return true;
+  }
+  return false;
 }
 
 function pathInsideProject(projectRoot, target) {
@@ -374,6 +459,18 @@ function pathInsideProject(projectRoot, target) {
     return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
   };
   if (!inside(resolve(projectRoot), target)) return false;
+  // M22 slice 17 (#287): a dangling symlink as the final component
+  // realpath-throws and the parent walk below judged it inside —
+  // the stub write then followed the link outside the project.
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      const linkTarget = resolve(dirname(target), readlinkSync(target));
+      if (!inside(resolve(projectRoot), linkTarget)) return false;
+      try {
+        if (!inside(realpathSync(projectRoot), realpathSync(linkTarget))) return false;
+      } catch { /* dangling but lexically inside */ }
+    }
+  } catch { /* absent target: parent walk below decides */ }
   try {
     const realRoot = realpathSync(projectRoot);
     let probe = target;
@@ -509,7 +606,7 @@ async function runCodexExec(prompt, opts) {
     let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
     const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
     let timedOutRecovered = false;
-    if (output && artifactReportsFailure(output) && code === 0) {
+    if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
@@ -540,7 +637,7 @@ async function runClaudeCli(prompt, opts) {
     ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
     const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
     let timedOutRecovered = false;
-    if (output && artifactReportsFailure(output) && code === 0) {
+    if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
@@ -619,7 +716,7 @@ async function runWithRetry(label, runner, prompt, opts) {
   const attempts = [];
   for (let attempt = 1; attempt <= retries + 1; attempt += 1) {
     const result = await runner(prompt, opts);
-    const normalized = { attempt, ...result };
+    const normalized = { attempt, ...result, cli_error: extractCliError(result.stdout) };
     attempts.push(normalized);
     if (!shouldRetry(normalized) || attempt > retries) {
       return finalizeAttemptSeries(label, attempts);
@@ -633,7 +730,40 @@ async function runWithRetry(label, runner, prompt, opts) {
 
 function shouldRetry(result) {
   if (result.timedOut) return true;
-  return result.code !== 0;
+  return result.code !== 0 || result.cli_error === true;
+}
+
+// M22 slice 17 (#287): a CLI that reports an error result
+// (claude is_error / subtype error_*, codex turn.failed) but
+// exits 0 completed the phase — the exit code was the only
+// verdict read. The stream's own error report is a failure.
+function extractCliError(stdout) {
+  for (const line of String(stdout || '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let payload;
+    try { payload = JSON.parse(trimmed); } catch { continue; }
+    if (!payload || typeof payload !== 'object') continue;
+    if (payload.is_error === true) return true;
+    if (typeof payload.subtype === 'string'
+      && payload.subtype.trim().toLowerCase().startsWith('error')) return true;
+    if (payload.type === 'turn.failed' || payload.type === 'error') return true;
+  }
+  return false;
+}
+
+const MAX_AGENT_RETRIES = 10;
+function sanitizeAgentRetries(value) {
+  if (value === Infinity) return MAX_AGENT_RETRIES;
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.min(MAX_AGENT_RETRIES, Math.floor(parsed));
+}
+
+function sanitizeAgentMs(value, fallback) {
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.min(300_000, Math.floor(parsed));
 }
 
 // M22 slice 15 (#283): the CLI usage report never left the raw
@@ -650,7 +780,11 @@ function extractCliUsage(stdout) {
     cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
     total_cost_usd: 0,
   };
-  const num = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
+  const num = (value) => {
+    const parsed = typeof value === 'string' && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(value.trim())
+      ? Number(value.trim()) : value;
+    return typeof parsed === 'number' && Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
   for (const line of String(stdout || '').split('\n')) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('{')) continue;
@@ -678,7 +812,7 @@ function extractCliUsage(stdout) {
 
 function finalizeAttemptSeries(label, attempts) {
   const last = attempts[attempts.length - 1] || {};
-  const succeeded = last.code === 0 && !last.timedOut;
+  const succeeded = last.code === 0 && !last.timedOut && last.cli_error !== true;
   const retriesUsed = Math.max(0, attempts.length - 1);
   const attemptUsage = attempts.map((attempt) => extractCliUsage(attempt.stdout));
   const totalUsage = attemptUsage.reduce((acc, usage) => {
@@ -694,6 +828,7 @@ function finalizeAttemptSeries(label, attempts) {
   return {
     ok: succeeded,
     status: succeeded ? `${label}_completed` : (last.timedOut ? `${label}_timed_out` : `${label}_failed`),
+    cli_error: last.cli_error === true,
     code: last.code,
     signal: last.signal || null,
     stdout: last.stdout || '',

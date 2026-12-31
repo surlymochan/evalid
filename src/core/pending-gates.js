@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isValidIdSegment } from './id-segment.js';
-import { assertNoLiveRunLock } from './run-lock.js';
+import { assertNoLiveRunLock, assertStateDirNotSymlink } from './run-lock.js';
 
 function nowIso() {
   return new Date().toISOString();
@@ -43,6 +43,7 @@ export function ackPendingGate(projectRoot = process.cwd(), phase, options = {})
   if (!isValidIdSegment(phase)) {
     throw new Error(`Invalid phase ${JSON.stringify(phase)}: must be a single path segment`);
   }
+  assertStateDirNotSymlink(projectRoot);
   const gateFile = resolve(resolvePendingGatesDir(projectRoot), `${phase}.json`);
   // M22 slice 16 (#285): ack writes through a symlinked gate file
   // (or pending-gates dir) to a file outside the project.
