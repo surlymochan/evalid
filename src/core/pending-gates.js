@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isValidIdSegment } from './id-segment.js';
-import { assertNoLiveRunLock, assertStateDirNotSymlink } from './run-lock.js';
+import { assertNoLiveRunLock, assertStateDirNotSymlink, statePathHasSymlink } from './run-lock.js';
 
 function nowIso() {
   return new Date().toISOString();
@@ -21,6 +21,9 @@ function readGateFile(filePath) {
 }
 
 export function listPendingGates(projectRoot = process.cwd()) {
+  // M22 slice 18 (#289): ack refused a symlinked pending-gates dir
+  // (slice 16) but listing still read forged gates through it.
+  if (statePathHasSymlink(projectRoot, ['pending-gates'])) return [];
   const dir = resolvePendingGatesDir(projectRoot);
   if (!existsSync(dir)) {
     return [];

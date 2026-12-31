@@ -128,11 +128,33 @@ export function extractTokenUsage(result) {
   // [{turns: 99}] or usage: [{turns: 99}] lost its turns entirely.
   // M22 slice 10 (#273): flatten recursively — usage: [[{turns}]]
   // nested one level deeper dropped the report the same way.
+  // M22 slice 18 (#289): a revoked-proxy result threw out of
+  // Array.isArray instead of reading as no usage, and
+  // shared-reference nested arrays multiplied flatten entries
+  // without bound (fanout 6 x depth 7 ~1s, deeper hangs the run
+  // inside capture). Cap the flattened container count; a real
+  // usage report never needs anywhere near the cap.
+  let flattenBudget = 1024;
   const flatten = (value, depth = 0) => {
-    if (Array.isArray(value)) {
-      return depth >= 8 ? [] : value.flatMap((entry) => flatten(entry, depth + 1));
+    let isArray = false;
+    try { isArray = Array.isArray(value); } catch { return []; }
+    if (isArray) {
+      if (depth >= 8 || flattenBudget <= 0) return [];
+      const out = [];
+      let entries;
+      try { entries = [...value]; } catch { return []; }
+      for (const entry of entries) {
+        if (flattenBudget <= 0) break;
+        out.push(...flatten(entry, depth + 1));
+      }
+      return out;
     }
-    return value && typeof value === 'object' ? [value] : [];
+    if (value && typeof value === 'object') {
+      if (flattenBudget <= 0) return [];
+      flattenBudget -= 1;
+      return [value];
+    }
+    return [];
   };
   const safeField = (obj, key) => {
     try { return obj?.[key]; } catch { return undefined; }
@@ -183,7 +205,7 @@ export function extractTokenUsage(result) {
   // wrapper/usage nesting for turns, bounded, turns-only.
   const turnContainers = [...containers];
   const walkWrappers = (value, depth) => {
-    if (depth > 4) return;
+    if (depth > 4 || turnContainers.length >= 1024) return;
     for (const entry of flatten(value)) {
       turnContainers.push(entry);
       for (const key of ['data', 'result', 'usage', 'token_usage', 'usage_metadata', 'usageMetadata', 'tokenUsage', 'metrics', 'meta', 'metadata', 'response', 'stats', 'payload', 'body', 'output', 'response_metadata', 'usage_metrics']) {

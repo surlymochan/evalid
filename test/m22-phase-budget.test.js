@@ -6,13 +6,16 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import {
   WorkflowExecutor,
+  atomResultOk,
   budgetOverrideApplies,
+  normalizeAtomOutput,
   budgetOverrideUnknownPhases,
   phaseBudgetAction,
   sameChangeId,
 } from '../src/core/workflow-executor.js';
 import { buildWorkflowManifest } from '../src/core/workflow-integrity.js';
-import { ackPendingGate } from '../src/core/pending-gates.js';
+import { ackPendingGate, listPendingGates } from '../src/core/pending-gates.js';
+import { appendExecutionLogSync, readExecutionLog } from '../src/core/execution-log.js';
 import { extractTokenUsage } from '../src/core/phase-cost.js';
 import { prepareWorkflowRerun } from '../src/core/workflow-rerun.js';
 import { loadWorkflowState, saveWorkflowState } from '../src/core/workflow-state.js';
@@ -3075,6 +3078,180 @@ describe('M22 slice 17 audit fixes (#287)', () => {
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('M22 slice 18 audit fixes (#289)', () => {
+  const phase18 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'A.one' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make18(projectRoot, registry, phase, input = {}) {
+    seedChange(projectRoot, 'chg-m22s18');
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: Array.isArray(phase) ? phase : [phase], registry,
+      projectRoot, changeId: 'chg-m22s18',
+      input: { remote_available: true, ...input }, exitOnFailure: false,
+    });
+  }
+
+  test('rerun prep does not delete through a symlinked pending-gates dir', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s18-rerun-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s18-rout-'));
+    try {
+      mkdirSync(resolve(projectRoot, '.as-xflow'), { recursive: true });
+      writeFileSync(resolve(outside, 'execute.json'), 'VICTIM', 'utf8');
+      symlinkSync(outside, resolve(projectRoot, '.as-xflow', 'pending-gates'));
+      assert.throws(() => prepareWorkflowRerun({
+        workflow: WORKFLOW, phases: [phase18()], projectRoot,
+        changeId: 'chg-m22s18', phaseId: 'execute',
+      }), /symlink/);
+      assert.equal(existsSync(resolve(outside, 'execute.json')), true);
+      assert.deepEqual(listPendingGates(projectRoot), []);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('phase-cost and execution-log symlinks do not write outside', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s18-cost-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s18-cout-'));
+    try {
+      seedChange(projectRoot, 'chg-m22s18');
+      mkdirSync(resolve(projectRoot, '.as-xflow', 'logs'), { recursive: true });
+      for (const name of ['victim.json', 'victim.jsonl', 'victim.ndjson']) {
+        writeFileSync(resolve(outside, name), 'ORIGINAL\n', 'utf8');
+      }
+      symlinkSync(resolve(outside, 'victim.json'),
+        resolve(projectRoot, '.as-xflow', 'phase-cost.json'));
+      symlinkSync(resolve(outside, 'victim.jsonl'),
+        resolve(projectRoot, '.as-xflow', 'phase-cost-ledger.jsonl'));
+      symlinkSync(resolve(outside, 'victim.ndjson'),
+        resolve(projectRoot, '.as-xflow', 'logs', 'execution.ndjson'));
+      const registry = { atoms: { 'A.one': { track: 'lite', type: 'js',
+        module: resolve(projectRoot, 'a.mjs') } } };
+      writeFileSync(resolve(projectRoot, 'a.mjs'),
+        'export default async function run() { return { ok: true, turns: 1 }; }', 'utf8');
+      const ex = make18(projectRoot, registry, phase18());
+      await ex.run();
+      for (const name of ['victim.json', 'victim.jsonl', 'victim.ndjson']) {
+        assert.equal(readFileSync(resolve(outside, name), 'utf8'), 'ORIGINAL\n', name);
+      }
+      assert.throws(() => appendExecutionLogSync(projectRoot, { kind: 'probe' }), /symlink/);
+      const log = await readExecutionLog(projectRoot);
+      assert.deepEqual(log.entries, []);
+      assert.equal(log.chain.ok, false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('symlinked state file and status mirror do not feed forged counters', async () => {
+    for (const mode of ['state', 'mirror', 'change-dir']) {
+      const projectRoot = mkdtempSync(join(tmpdir(), `evalid-m22s18-${mode}-`));
+      const outside = mkdtempSync(join(tmpdir(), `evalid-m22s18-${mode}out-`));
+      try {
+        const changeDir = seedChange(projectRoot, 'chg-m22s18');
+        mkdirSync(resolve(projectRoot, '.as-xflow'), { recursive: true });
+        if (mode === 'state') {
+          writeFileSync(resolve(outside, 'state.json'), JSON.stringify({
+            workflow: WORKFLOW.name, change_id: 'chg-m22s18',
+            phase_attempts: { execute: 0 }, completed_phases: [],
+          }), 'utf8');
+          symlinkSync(resolve(outside, 'state.json'),
+            resolve(projectRoot, '.as-xflow', 'workflow-state.json'));
+        } else if (mode === 'mirror') {
+          writeFileSync(resolve(outside, 'status.json'), JSON.stringify({
+            change_id: 'chg-m22s18', phase_attempts: { execute: 0 },
+          }), 'utf8');
+          rmSync(resolve(changeDir, 'status.json'));
+          symlinkSync(resolve(outside, 'status.json'), resolve(changeDir, 'status.json'));
+        } else {
+          writeFileSync(resolve(outside, 'status.json'), JSON.stringify({
+            change_id: 'chg-m22s18', phase_attempts: { execute: 0 },
+          }), 'utf8');
+          rmSync(changeDir, { recursive: true, force: true });
+          symlinkSync(outside, changeDir);
+        }
+        const registry = { atoms: { 'A.one': { track: 'lite', type: 'js',
+          module: resolve(projectRoot, 'a.mjs') } } };
+        writeFileSync(resolve(projectRoot, 'a.mjs'),
+          'export default async function run() { return { ok: true }; }', 'utf8');
+        const ex = new WorkflowExecutor({
+          workflow: WORKFLOW, phases: [phase18()], registry,
+          projectRoot, changeId: 'chg-m22s18',
+          input: { remote_available: true }, exitOnFailure: false,
+        });
+        await assert.rejects(() => ex.run(), /symlink/, mode);
+        if (mode === 'change-dir') {
+          assert.equal(JSON.parse(readFileSync(
+            resolve(outside, 'status.json'), 'utf8')).phase_attempts.execute, 0);
+        }
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('agent task/prompt file symlinks do not write outside', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s18-task-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s18-tout-'));
+    try {
+      seedChange(projectRoot, 'chg-m22s18');
+      mkdirSync(resolve(projectRoot, '.as-xflow', 'pending-tasks'), { recursive: true });
+      writeFileSync(resolve(outside, 'victim.json'), 'ORIGINAL', 'utf8');
+      writeFileSync(resolve(outside, 'victim.md'), 'ORIGINAL', 'utf8');
+      symlinkSync(resolve(outside, 'victim.json'),
+        resolve(projectRoot, '.as-xflow', 'pending-tasks', 'execute.A.one.json'));
+      symlinkSync(resolve(outside, 'victim.md'),
+        resolve(projectRoot, '.as-xflow', 'pending-tasks', 'execute.A.one.prompt.md'));
+      const registry = { atoms: { 'A.one': {
+        track: 'heavy', type: 'agent_invoke',
+        module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+        agent_config: { adapter: 'stub' },
+        expected_artifact: 'specs/changes/${change_id}/artifact.json',
+        prompt: 'x', stub_config: { summary: 's' },
+      } } };
+      await assert.rejects(() => make18(projectRoot, registry, phase18()).run(), /atom_failed/);
+      assert.equal(readFileSync(resolve(outside, 'victim.json'), 'utf8'), 'ORIGINAL');
+      assert.equal(readFileSync(resolve(outside, 'victim.md'), 'utf8'), 'ORIGINAL');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('revoked-proxy and shared-array reports do not crash or hang capture', () => {
+    const { proxy, revoke } = Proxy.revocable({ turns: 99 }, {});
+    revoke();
+    assert.equal(extractTokenUsage(proxy), null);
+    assert.equal(normalizeAtomOutput(proxy).ok, false);
+    let nested = { turns: 99 };
+    for (let i = 0; i < 7; i += 1) nested = Array(6).fill(nested);
+    const started = Date.now();
+    assert.equal(extractTokenUsage({ usage: nested })?.turns, 99);
+    assert.ok(Date.now() - started < 500, 'shared-array flatten must stay bounded');
+  });
+
+  test('bare NaN and empty/pending ok fail the atom', async () => {
+    assert.equal(normalizeAtomOutput(NaN).ok, false);
+    assert.equal(atomResultOk({ ok: '' }), false);
+    assert.equal(atomResultOk({ ok: 'pending_human' }), false);
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s18-nan-'));
+    try {
+      writeFileSync(resolve(projectRoot, 'a.mjs'),
+        'export default async function run() { return NaN; }', 'utf8');
+      const registry = { atoms: { 'A.one': { track: 'lite', type: 'js',
+        module: resolve(projectRoot, 'a.mjs') } } };
+      await assert.rejects(() => make18(projectRoot, registry, phase18()).run(), /atom_failed/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 });

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, renameSync, rmSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
-import { assertNoLiveRunLock, assertStateDirNotSymlink } from './run-lock.js';
+import { assertNoLiveRunLock, assertStateDirNotSymlink, assertStatePathNotSymlink } from './run-lock.js';
 import { isValidIdSegment } from './id-segment.js';
 
 function nowIso() {
@@ -80,6 +80,11 @@ export function prepareWorkflowRerun({
   }
 
   assertNoLiveRunLock(projectRoot, 'prepare a rerun');
+  // M22 slice 18 (#289): a symlinked pending-gates dir made the
+  // gate cleanup below delete a .json outside the project, and a
+  // symlinked state file fed forged counters into the rerun state.
+  assertStatePathNotSymlink(projectRoot, ['pending-gates']);
+  assertStatePathNotSymlink(projectRoot, ['workflow-state.json']);
   const phaseOrder = phases.map((phase) => phase.id);
   const phaseIndex = phaseOrder.indexOf(phaseId);
   const previousPhase = phaseIndex > 0 ? phaseOrder[phaseIndex - 1] : null;
