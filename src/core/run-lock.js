@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 // M22 slice 16 (#285): the executor's run lock only gated other
@@ -31,5 +31,22 @@ export function assertNoLiveRunLock(projectRoot, action) {
       `workflow_run_locked: cannot ${action} while a workflow run is active in this project `
       + `(pid ${lock.pid}, run ${lock.run_id || 'unknown'}, started ${lock.started_at || 'unknown'}); `
       + 'wait for it to finish or pause at its gate');
+  }
+}
+
+// M22 slice 17 (#287): slice 16 refused a symlinked pending-gates
+// dir/file, but the parent .as-xflow itself could be a symlink —
+// state, lock, cost and gate writes all landed outside the project
+// while every per-file check passed. Refuse the symlinked state
+// dir at every entry point that writes under it.
+export function assertStateDirNotSymlink(projectRoot = process.cwd()) {
+  const stateDir = resolve(projectRoot, '.as-xflow');
+  try {
+    if (lstatSync(stateDir).isSymbolicLink()) {
+      throw new Error(
+        `workflow state dir is a symlink, refusing to follow it: ${stateDir}`);
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
   }
 }

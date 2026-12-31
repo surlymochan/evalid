@@ -2813,3 +2813,268 @@ describe('M22 slice 16 audit fixes (#285)', () => {
     }
   });
 });
+
+describe('M22 slice 17 audit fixes (#287)', () => {
+  const phase17 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'A.one' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make17(projectRoot, registry, phase, input = {}) {
+    seedChange(projectRoot, 'chg-m22s17');
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: Array.isArray(phase) ? phase : [phase], registry,
+      projectRoot, changeId: 'chg-m22s17',
+      input: { remote_available: true, ...input }, exitOnFailure: false,
+    });
+  }
+  function jsRegistry17(projectRoot, bodies) {
+    const dir = resolve(projectRoot, 'mock-atoms');
+    mkdirSync(dir, { recursive: true });
+    const atoms = {};
+    for (const [id, body] of Object.entries(bodies)) {
+      const file = resolve(dir, `${id.replaceAll('.', '-')}.mjs`);
+      writeFileSync(file, body, 'utf8');
+      atoms[id] = { track: 'lite', type: 'js', module: file };
+    }
+    return { atoms };
+  }
+  function agentRegistry17(projectRoot, binName, script, agentConfig = {}) {
+    const fakeBin = resolve(projectRoot, 'bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(resolve(fakeBin, binName), script, 'utf8');
+    chmodSync(resolve(fakeBin, binName), 0o755);
+    return { atoms: { 'A.one': {
+      track: 'heavy', type: 'agent_invoke',
+      module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+      agent_config: { adapter: binName === 'codex' ? 'codex_cli' : 'claude_cli', timeout_ms: 10000, ...agentConfig },
+      expected_artifact: 'specs/changes/${change_id}/artifact.json',
+      prompt: 'fake agent task',
+    } } };
+  }
+
+  test('shell atom report forms reach verdict and budget like python', async () => {
+    for (const script of [
+      'echo log\necho \'{\n  "ok": false,\n  "turns": 3\n}\'',
+      'echo \'[{"ok":true,"turns":3},{"ok":false}]\'',
+      'echo false',
+      'echo \'"{\\"ok\\":false,\\"turns\\":3}"\'',
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-shell-'));
+      try {
+        writeFileSync(resolve(projectRoot, 'atom.sh'), `#!/bin/bash\n${script}\n`, 'utf8');
+        const registry = { atoms: { 'A.one': { track: 'lite', type: 'shell', script: resolve(projectRoot, 'atom.sh') } } };
+        await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /atom_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+    const okRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-shell-ok-'));
+    try {
+      writeFileSync(resolve(okRoot, 'atom.sh'),
+        '#!/bin/bash\necho log\necho \'{\n  "ok": true,\n  "turns": 3\n}\'\n', 'utf8');
+      const registry = { atoms: { 'A.one': { track: 'lite', type: 'shell', script: resolve(okRoot, 'atom.sh') } } };
+      const ex = make17(okRoot, registry, phase17());
+      await ex.run();
+      assert.equal(ex.runtime.phaseCosts.at(-1).tokens.turns, 3);
+    } finally {
+      rmSync(okRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('reported turns over cap stop before the next atom burns', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-mid-'));
+    try {
+      const registry = jsRegistry17(projectRoot, {
+        'A.one': `export default async function run() { return { ok: true, turns: 99 }; }`,
+        'B.two': `import { writeFileSync } from 'node:fs';
+          export default async function run(input, ctx) {
+            writeFileSync(ctx.projectRoot + '/second-ran.txt', 'x'); return { ok: true };
+          }`,
+      });
+      const ex = make17(projectRoot, registry, phase17({ atoms: [{ id: 'A.one' }, { id: 'B.two' }] }));
+      await assert.rejects(() => ex.run(), /phase_budget_exceeded/);
+      assert.equal(existsSync(resolve(projectRoot, 'second-ran.txt')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('agent fresh failure artifacts and CLI error results do not pass', async () => {
+    const originalPath = process.env.PATH || '';
+    try {
+      for (const artifact of ['{"ok":"false"}', '{"error":"boom"}', 'false',
+        '[{"ok":false}]', '{"status":"needs_human"}', '{"verdict":"reject"}']) {
+        const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-agent-'));
+        try {
+          const registry = agentRegistry17(projectRoot, 'claude', [
+            '#!/bin/sh',
+            'mkdir -p "$PWD/specs/changes/chg-m22s17"',
+            `cat > "$PWD/specs/changes/chg-m22s17/artifact.json" <<'JSON'`,
+            artifact,
+            'JSON',
+          ].join('\n'));
+          process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+          await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /atom_failed/);
+        } finally {
+          rmSync(projectRoot, { recursive: true, force: true });
+        }
+      }
+      // CLI reports an error result but exits 0 with an ok artifact.
+      for (const [binName, line] of [
+        ['claude', '{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":3}'],
+        ['codex', '{"type":"turn.failed","error":{"message":"boom"}}'],
+      ]) {
+        const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-clierr-'));
+        try {
+          const registry = agentRegistry17(projectRoot, binName, [
+            '#!/bin/sh',
+            'mkdir -p "$PWD/specs/changes/chg-m22s17"',
+            'echo \'{"ok":true}\' > "$PWD/specs/changes/chg-m22s17/artifact.json"',
+            `echo '${line}'`,
+          ].join('\n'));
+          process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+          await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /atom_failed/);
+        } finally {
+          rmSync(projectRoot, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  test('agent retries are capped instead of unbounded', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-retry-'));
+    try {
+      const registry = agentRegistry17(projectRoot, 'claude', [
+        '#!/bin/sh',
+        'echo x >> "$PWD/count.txt"',
+        'mkdir -p "$PWD/specs/changes/chg-m22s17"',
+        'echo \'{"ok":false}\' > "$PWD/specs/changes/chg-m22s17/artifact.json"',
+        'exit 1',
+      ].join('\n'), { retries: 100 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /atom_failed/);
+      const attempts = readFileSync(resolve(projectRoot, 'count.txt'), 'utf8').trim().split('\n').length;
+      assert.equal(attempts, 11);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('auto human-gate approval does not replay after auto mode ends', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-auto-'));
+    const original = process.env.XFLOW_AUTO_HUMAN_GATES;
+    try {
+      const registry = jsRegistry17(projectRoot, {
+        'A.one': `export default async function run() { return { ok: true }; }`,
+      });
+      const phase = phase17({ gate: { type: 'human', on_fail: 'stop' } });
+      const resetResume = () => {
+        for (const file of [
+          resolve(projectRoot, '.as-xflow', 'workflow-state.json'),
+          resolve(projectRoot, 'specs', 'changes', 'chg-m22s17', 'status.json'),
+        ]) {
+          const state = JSON.parse(readFileSync(file, 'utf8'));
+          state.last_completed_phase = null;
+          writeFileSync(file, JSON.stringify(state), 'utf8');
+        }
+      };
+      process.env.XFLOW_AUTO_HUMAN_GATES = '1';
+      await make17(projectRoot, registry, phase).run();
+      resetResume();
+      await make17(projectRoot, registry, phase).run();
+      delete process.env.XFLOW_AUTO_HUMAN_GATES;
+      resetResume();
+      await assert.rejects(() => make17(projectRoot, registry, phase).run(), /gate_failed/);
+      ackPendingGate(projectRoot, 'execute');
+      await make17(projectRoot, registry, phase).run();
+    } finally {
+      if (original === undefined) delete process.env.XFLOW_AUTO_HUMAN_GATES;
+      else process.env.XFLOW_AUTO_HUMAN_GATES = original;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('.as-xflow symlink does not redirect state or gate writes outside', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-link-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s17-out-'));
+    try {
+      mkdirSync(resolve(outside, 'pending-gates'), { recursive: true });
+      writeFileSync(resolve(outside, 'pending-gates', 'execute.json'),
+        JSON.stringify({ phase: 'execute', change_id: 'chg-m22s17', status: 'pending_human' }), 'utf8');
+      symlinkSync(outside, resolve(projectRoot, '.as-xflow'));
+      assert.throws(() => ackPendingGate(projectRoot, 'execute'), /symlink/);
+      assert.equal(JSON.parse(readFileSync(
+        resolve(outside, 'pending-gates', 'execute.json'), 'utf8')).status, 'pending_human');
+      assert.throws(() => prepareWorkflowRerun({
+        workflow: WORKFLOW, phases: [phase17()], projectRoot,
+        changeId: 'chg-m22s17', phaseId: 'execute',
+      }), /symlink/);
+      const registry = jsRegistry17(projectRoot, {
+        'A.one': `export default async function run() { return { ok: true }; }`,
+      });
+      await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /symlink/);
+      assert.equal(existsSync(resolve(outside, 'workflow-state.json')), false);
+      assert.equal(existsSync(resolve(outside, 'workflow.lock')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('dangling-symlink artifact is not written through outside', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-dangle-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s17-dout-'));
+    try {
+      const changeDir = seedChange(projectRoot, 'chg-m22s17');
+      symlinkSync(resolve(outside, 'evil.json'), resolve(changeDir, 'artifact.json'));
+      const registry = { atoms: { 'A.one': {
+        track: 'heavy', type: 'agent_invoke',
+        module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+        agent_config: { adapter: 'stub' },
+        expected_artifact: 'specs/changes/${change_id}/artifact.json',
+        prompt: 'x', stub_config: { summary: 's' },
+      } } };
+      await assert.rejects(() => make17(projectRoot, registry, phase17()).run(), /atom_failed/);
+      assert.equal(existsSync(resolve(outside, 'evil.json')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('rerun and atom ids cannot traverse outside their directories', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s17-trav-'));
+    const outside = mkdtempSync(join(tmpdir(), 'evalid-m22s17-tout-'));
+    try {
+      seedChange(projectRoot, 'chg-m22s17');
+      writeFileSync(resolve(outside, 'victim.json'), 'x', 'utf8');
+      const rel = `../../../${outside.split('/').at(-1)}/victim`;
+      assert.throws(() => prepareWorkflowRerun({
+        workflow: WORKFLOW, phases: [phase17({ id: rel })], projectRoot,
+        changeId: 'chg-m22s17', phaseId: rel,
+      }), /invalid phase/i);
+      assert.equal(existsSync(resolve(outside, 'victim.json')), true);
+      const evilAtom = `../../../../${outside.split('/').at(-1)}/evil`;
+      const registry = { atoms: { [evilAtom]: {
+        track: 'heavy', type: 'agent_invoke',
+        module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+        agent_config: { adapter: 'stub' },
+        expected_artifact: 'specs/changes/${change_id}/artifact.json',
+        prompt: 'x', stub_config: { summary: 's' },
+      } } };
+      assert.throws(
+        () => make17(projectRoot, registry, phase17({ atoms: [{ id: evilAtom }] })),
+        /invalid atom/i);
+      assert.equal(existsSync(resolve(outside, 'evil.json')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});

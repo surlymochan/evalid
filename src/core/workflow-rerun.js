@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, renameSync, rmSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
-import { assertNoLiveRunLock } from './run-lock.js';
+import { assertNoLiveRunLock, assertStateDirNotSymlink } from './run-lock.js';
+import { isValidIdSegment } from './id-segment.js';
 
 function nowIso() {
   return new Date().toISOString();
@@ -58,6 +59,17 @@ export function prepareWorkflowRerun({
   phaseId,
   atomId = null,
 }) {
+  // M22 slice 17 (#287): the phase id becomes a pending-gates path
+  // segment below — a traversal id deleted a .json file outside
+  // pending-gates/ (the executor validates phase ids, rerun prep
+  // standalone did not).
+  if (!isValidIdSegment(phaseId)) {
+    throw new Error(`Invalid phase ${JSON.stringify(phaseId)}: must be a single path segment`);
+  }
+  if (changeId != null && !isValidIdSegment(changeId)) {
+    throw new Error(`Invalid change_id ${JSON.stringify(changeId)}: must be a single path segment`);
+  }
+  assertStateDirNotSymlink(projectRoot);
   const targetPhase = phases.find((phase) => phase.id === phaseId);
   if (!targetPhase) {
     throw new Error(`Unknown rerun phase: ${phaseId}`);

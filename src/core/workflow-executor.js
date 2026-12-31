@@ -147,6 +147,14 @@
  * under a live run lock; pending-gate symlinks are refused;
  * manual human-gate approvals are consumed on use; agent_invoke
  * expected artifacts outside the project are refused.
+ * M22 slice 17 (#287): shell reports get the python forms
+ * (pretty/scalar/double-encoded/array); reported turns stop a
+ * fail_loud phase before the next atom burns; agent failure
+ * artifacts and CLI error results do not pass on exit 0; agent
+ * retries are capped; auto human-gate approvals do not replay
+ * after auto mode ends; a symlinked .as-xflow state dir is
+ * refused; dangling-symlink artifacts are not written through;
+ * rerun/atom ids cannot traverse outside their directories.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -159,6 +167,7 @@ import { addTokenUsage, buildPhaseCostReport, emptyTokenUsage, extractTokenUsage
 import { createConcurrencyPolicy } from './concurrency-policy.js';
 import { buildWorkflowManifest } from './workflow-integrity.js';
 import { isValidIdSegment, foldIdSegment } from './id-segment.js';
+import { assertStateDirNotSymlink } from './run-lock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -613,6 +622,23 @@ export class WorkflowExecutor {
         throw new Error(`duplicate phase id ${JSON.stringify(phase.id)} in workflow "${workflow?.name || 'unknown'}"`);
       }
       seenPhaseIds.add(folded);
+      // M22 slice 17 (#287): atom ids become path segments too
+      // (agent_invoke pending-tasks/<phase>.<atom>.json) — a
+      // traversal atom id wrote task files outside pending-tasks/.
+      for (const atomRef of phase.atoms || []) {
+        if (!isValidIdSegment(atomRef.id)) {
+          throw new Error(
+            `invalid atom id ${JSON.stringify(atomRef.id)}: `
+            + 'must be a single path segment (no separators, trailing dot/space, '
+            + '":" or reserved device names)');
+        }
+      }
+      if (phase.gate?.atom && !isValidIdSegment(phase.gate.atom)) {
+        throw new Error(
+          `invalid atom id ${JSON.stringify(phase.gate.atom)}: `
+          + 'must be a single path segment (no separators, trailing dot/space, '
+          + '":" or reserved device names)');
+      }
     }
     this.input = input;
     this.exitOnFailure = exitOnFailure;
@@ -838,6 +864,7 @@ export class WorkflowExecutor {
   // a live owner fails loud with its identity. Released on every
   // run() exit path, including human-gate pauses.
   acquireRunLock() {
+    assertStateDirNotSymlink(this.projectRoot);
     const lockFile = resolve(this.projectRoot, '.as-xflow', 'workflow.lock');
     mkdirSync(dirname(lockFile), { recursive: true });
     const owner = {
@@ -1267,6 +1294,7 @@ export class WorkflowExecutor {
         }
         runnableAtoms.push(atomRef);
       }
+      let turnsCheckedAt = 0;
       if (runnableAtoms.length > 0) {
         for (const batch of this.buildAtomBatches(runnableAtoms)) {
           this.ensureNotAborted();
@@ -1307,6 +1335,14 @@ export class WorkflowExecutor {
               console.log(`  ✓ Atom ${atomRef.id}`);
             }
           }
+          // M22 slice 17 (#287): the reported-turns check ran only
+          // after every atom in the phase — an atom reporting 99
+          // turns against a cap of 10 still let the next atom burn
+          // before the fail_loud stop. Check between batches.
+          turnsCheckedAt = await this.enforceReportedTurns({
+            phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
+            phaseStartedAtMs, alreadyChecked: turnsCheckedAt,
+          });
         }
       }
 
@@ -1314,9 +1350,9 @@ export class WorkflowExecutor {
       // enforceReportedTurns). Checked after atoms and again after
       // the gate — a deterministic gate atom reporting turns used
       // to escape the check entirely (M22 slice 4, #261).
-      let turnsCheckedAt = await this.enforceReportedTurns({
+      turnsCheckedAt = await this.enforceReportedTurns({
         phase, phaseIndex: i, turnBudget, budgetAction, phaseAttempt,
-        phaseStartedAtMs, alreadyChecked: 0,
+        phaseStartedAtMs, alreadyChecked: turnsCheckedAt,
       });
 
       // Gate check
@@ -1775,12 +1811,35 @@ export class WorkflowExecutor {
       if (stdout) process.stdout.write(stdout);
       if (stderr) process.stderr.write(stderr);
       const candidates = [];
-      const noteShellCandidate = (candidate) => {
+      // M22 slice 17 (#287): slice 16 parsed only whole-text and
+      // single-line JSON — a pretty-printed report after a log
+      // line, a bare scalar (false), a double-encoded report and
+      // an array with a later ok:false element all completed the
+      // phase, the python forms from slices 7/9/10/15 in shell
+      // dress. Mirror the python candidate reading.
+      const noteShellCandidate = (candidate, scalarVerdict = false) => {
+        if (scalarVerdict && (typeof candidate === 'boolean'
+          || typeof candidate === 'number' || candidate === null)) {
+          return { ok: candidate === true
+            || (typeof candidate === 'number' && candidate > 0) };
+        }
+        if (typeof candidate === 'string') {
+          const trimmed = candidate.trim();
+          if ((trimmed.startsWith('{') && trimmed.endsWith('}'))
+            || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+            try { return noteShellCandidate(parseJsonLoose(trimmed)); } catch { return null; }
+          }
+          return null;
+        }
         if (Array.isArray(candidate)) {
           let first = null;
           for (const entry of candidate) {
-            const noted = noteShellCandidate(entry);
+            const noted = noteShellCandidate(entry, scalarVerdict);
             if (noted && !first) first = noted;
+          }
+          if (candidate.some((entry) => entry && typeof entry === 'object'
+            && (isFailedOk(entry.ok) || (entry.ok === undefined && verdictSynonymFailed(entry))))) {
+            return { ok: false };
           }
           return first;
         }
@@ -1793,16 +1852,31 @@ export class WorkflowExecutor {
       let parsed = {};
       for (const text of [stdout, stderr]) {
         if (!text.trim()) continue;
-        try {
-          const noted = noteShellCandidate(parseJsonLoose(text.trim()));
+        const claim = (noted) => {
           if (noted && Object.keys(parsed).length === 0 && text === stdout) parsed = noted;
+        };
+        try {
+          claim(noteShellCandidate(parseJsonLoose(text.trim()), true));
           continue;
-        } catch { /* scan lines below */ }
-        for (const line of text.trim().split('\n')) {
-          try {
-            const noted = noteShellCandidate(parseJsonLoose(line.trim()));
-            if (noted && Object.keys(parsed).length === 0 && text === stdout) parsed = noted;
-          } catch { /* not a JSON line */ }
+        } catch { /* scan lines/blocks below */ }
+        const lines = text.trim().split('\n');
+        for (const line of lines) {
+          try { claim(noteShellCandidate(parseJsonLoose(line.trim()))); } catch { /* not a JSON line */ }
+        }
+        let attempts = 0;
+        outerShell: for (let start = lines.length - 1; start >= 0; start -= 1) {
+          if (!lines[start].trim().startsWith('{')) continue;
+          for (let end = start; end < lines.length; end += 1) {
+            if (!lines[end].trim().endsWith('}')) continue;
+            attempts += 1;
+            if (attempts > 2000) break outerShell;
+            try {
+              if (noteShellCandidate(parseJsonLoose(lines.slice(start, end + 1).join('\n')))) {
+                claim(candidates.at(-1));
+                break;
+              }
+            } catch { /* not a JSON block; keep scanning */ }
+          }
         }
       }
       const mergedUsage = {};
@@ -2108,7 +2182,12 @@ export class WorkflowExecutor {
             // phase (gate file copied across phases) is not this
             // phase's approval — slice 4 scoped approvals to their
             // change, this scopes them to their phase too.
+            // M22 slice 17 (#287): an auto approval is not a human
+            // decision — it only stands while auto mode is on.
+            // Honoring the file after XFLOW_AUTO_HUMAN_GATES was
+            // turned off replayed it on every re-entry with no ack.
             if (pending.status === 'approved'
+              && (pending.approved_by !== 'xflow-auto-human-gate' || autoApproveHumanGates)
               && (!pending.phase || pending.phase === phase.id)
               && (!this.changeId || sameChangeId(pending.change_id, this.changeId))) {
               // M22 slice 16 (#285): a manual approval is one human
