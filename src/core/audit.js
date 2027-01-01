@@ -74,6 +74,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import { resolveBoundedTimeoutMs, DEFAULT_MAX_OUTPUT_BYTES } from './bounded-process.js';
+
 /**
  * One row per command family: the shape a claim may take in prose
  * (`detect`, what isTestCommand matches) and the runnable slice harvested
@@ -234,7 +236,7 @@ export function runI6dCheck(workdir, options = {}) {
   // a JS-only diff is judged by the node half without it (M3 #120).
   const needsPytest = targets.length > 0 || hasPytestClaim;
   if (needsPytest) {
-    const pytestCheck = spawnSync(python, ['-c', 'import pytest'], { cwd: workdir, encoding: 'utf8', timeout: 60000 });
+    const pytestCheck = spawnSync(python, ['-c', 'import pytest'], { cwd: workdir, encoding: 'utf8', timeout: 60000, maxBuffer: DEFAULT_MAX_OUTPUT_BYTES });
     if (pytestCheck.status !== 0) {
       return { applicable: false, reason: 'pytest_unavailable' };
     }
@@ -253,7 +255,7 @@ export function runI6dCheck(workdir, options = {}) {
       '--diff-file', diffPath,
       '--',
       ...targets,
-    ], { cwd: workdir, encoding: 'utf8', timeout: timeoutMs });
+    ], { cwd: workdir, encoding: 'utf8', timeout: resolveBoundedTimeoutMs(timeoutMs, 300000), maxBuffer: DEFAULT_MAX_OUTPUT_BYTES });
     if (!existsSync(evidencePath)) {
       return {
         applicable: true,
@@ -1217,7 +1219,15 @@ function runShell(cwd, argv, timeoutMs) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_TEST_WORKER_ID;
-  const result = spawnSync(argv[0], argv.slice(1), { cwd, encoding: 'utf8', timeout: timeoutMs, env });
+  // M22 slice 20 (#293): no maxBuffer meant the spawnSync default
+  // 1MB killed a chatty claimed test command ENOBUFS, reading as a
+  // spawn error instead of its real exit; timeoutMs is resolved
+  // without coercion and clamped like every other bound.
+  const result = spawnSync(argv[0], argv.slice(1), {
+    cwd, encoding: 'utf8', env,
+    timeout: resolveBoundedTimeoutMs(timeoutMs, 300000),
+    maxBuffer: DEFAULT_MAX_OUTPUT_BYTES,
+  });
   const output = `${result.stdout || ''}${result.stderr || ''}`;
   return {
     exit: result.status === null ? null : result.status,
@@ -1299,7 +1309,7 @@ function replaySeal(workdir, repoRoot, seal, python, timeoutMs) {
     '--change-id', seal.changeId,
     '--phase', seal.phase,
     '--attempt', String(seal.attempt),
-  ], { cwd: workdir, encoding: 'utf8', timeout: timeoutMs });
+  ], { cwd: workdir, encoding: 'utf8', timeout: resolveBoundedTimeoutMs(timeoutMs, 300000), maxBuffer: DEFAULT_MAX_OUTPUT_BYTES });
   const lines = String(result.stdout || '').split('\n').reverse();
   let payload = null;
   for (const line of lines) {

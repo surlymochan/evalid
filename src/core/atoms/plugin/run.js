@@ -1,7 +1,11 @@
-import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
 import { resolveChangePath, writeJsonFile } from '../../change-artifacts.js';
+import {
+  runBoundedProcess,
+  resolveBoundedTimeoutMs,
+  resolveBoundedMaxOutputBytes,
+} from '../../bounded-process.js';
 
 export async function pluginRun(input = {}, context = {}) {
   const projectRoot = context.projectRoot || process.cwd();
@@ -12,9 +16,17 @@ export async function pluginRun(input = {}, context = {}) {
   const ref = input.ref || '';
   const dryRun = input.dry_run !== false;
   const payload = input.payload || {};
+  // M22 slice 20 (#293): timeout resolution never Number()-coerces
+  // (true used to become a 1ms kill, 'abc'/negative threw raw
+  // ERR_OUT_OF_RANGE out of spawnSync); malformed falls back to the
+  // 60s default and huge values clamp instead of wrapping.
   const result = dryRun
     ? dryRunResult(type, ref, payload)
-    : executePlugin({ type, ref, payload, projectRoot, timeoutMs: Number(input.timeout_ms || 60000) });
+    : await executePlugin({
+      type, ref, payload, projectRoot,
+      timeoutMs: resolveBoundedTimeoutMs(input.timeout_ms, 60000),
+      maxOutputBytes: resolveBoundedMaxOutputBytes(input.max_output_bytes),
+    });
 
   const output = {
     version: 1,
@@ -47,24 +59,34 @@ function dryRunResult(type, ref, payload) {
   };
 }
 
-function executePlugin({ type, ref, payload, projectRoot, timeoutMs }) {
+async function executePlugin({ type, ref, payload, projectRoot, timeoutMs, maxOutputBytes }) {
   if (type !== 'script') {
     return { status: 'error', error: `Non-dry-run ${type} plugins are not supported by the generic v1 provider` };
   }
   const scriptPath = resolve(projectRoot, ref);
   const started = Date.now();
-  const result = spawnSync('bash', [scriptPath], {
+  // M22 slice 20 (#293): bounded runner — process-group kill on
+  // timeout, stdin ignored, retained output capped (the spawnSync
+  // default 1MB maxBuffer killed chatty plugins ENOBUFS with no
+  // flag distinguishing it from a real failure).
+  const result = await runBoundedProcess('bash', [scriptPath], {
     cwd: projectRoot,
-    encoding: 'utf8',
-    timeout: timeoutMs,
+    timeoutMs,
+    maxOutputBytes,
     env: {
       ...process.env,
       PAYLOAD: JSON.stringify(payload),
     },
   });
+  const ok = result.status === 0 && !result.timedOut
+    && !result.outputLimitExceeded && !result.error;
   return {
-    status: result.status === 0 ? 'ok' : 'error',
+    status: ok ? 'ok' : 'error',
     exit_code: result.status,
+    signal: result.signal || null,
+    timed_out: result.timedOut === true,
+    output_limit_exceeded: result.outputLimitExceeded === true,
+    ...(result.error ? { error: String(result.error.message || result.error) } : {}),
     duration_ms: Date.now() - started,
     stdout: result.stdout || '',
     stderr: result.stderr || '',

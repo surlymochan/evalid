@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 import { resolveChangePath } from '../../change-artifacts.js';
+import { runBoundedProcess, resolveBoundedTimeoutMs } from '../../bounded-process.js';
 import { advanceWorkflowState, loadWorkflowState, resolveWorkflowStateFile, saveWorkflowState } from '../../workflow-state.js';
 
 const VALID_ARTIFACT_STATUSES = new Set(['draft', 'ready', 'blocked', 'pass', 'fail', 'done', 'completed', 'accepted', 'needs_human']);
@@ -89,21 +89,28 @@ export async function workflowGuard(input = {}, context = {}) {
     AS_XFLOW_WORKFLOW_GATE_TOKEN: gateToken,
   };
 
-  const result = spawnSync(command[0], command.slice(1), {
+  // M22 slice 20 (#293): the gate command ran spawnSync stdio
+  // inherit with no timeout at all — a hung command held the run
+  // unbounded and grandchildren survived any kill. Bounded runner
+  // (output still inherited for the driver, stdin ignored,
+  // input.timeout_ms resolved without coercion, default 30min,
+  // process-group kill).
+  const result = await runBoundedProcess(command[0], command.slice(1), {
     cwd: projectRoot,
     env,
-    encoding: 'utf8',
-    stdio: 'inherit',
+    capture: false,
+    timeoutMs: resolveBoundedTimeoutMs(input.timeout_ms),
   });
 
   if (result.error) {
     throw result.error;
   }
-  if (result.status !== 0) {
+  if (result.timedOut || result.status !== 0) {
     return {
       ok: false,
       status: result.status,
       signal: result.signal || null,
+      timed_out: result.timedOut === true,
       workflow_state: nextState,
     };
   }

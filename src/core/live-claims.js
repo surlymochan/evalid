@@ -50,11 +50,15 @@
  * sentence is now dropped from the claim set; a command some other,
  * ordinary sentence also asserts is still claimed.
  */
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 
 import { extractClaims, isTestCommand, parseReplayCounts } from './audit.js';
+import {
+  runBoundedProcess,
+  resolveBoundedTimeoutMs,
+  resolveBoundedMaxOutputBytes,
+} from './bounded-process.js';
 import { normalizeAgentEvents } from './agent-stream.js';
 
 export const LIVE_CLAIM_CHECK_TIMEOUT_MS = 120_000;
@@ -275,58 +279,37 @@ export function extractBareTestClaim(text, options = {}) {
  * (a replay under `node --test` must really run). Returns
  *   { exit, timedOut, spawnError, output, outputTail, durationMs }
  */
-export function runCommandAsync(argv, cwd, timeoutMs = LIVE_CLAIM_CHECK_TIMEOUT_MS) {
-  return new Promise((resolvePromise) => {
-    const started = Date.now();
-    const env = { ...process.env };
-    delete env.NODE_TEST_CONTEXT;
-    delete env.NODE_TEST_WORKER_ID;
-    let child;
-    try {
-      child = spawn(argv[0], argv.slice(1), { cwd, env });
-    } catch (error) {
-      resolvePromise({
-        exit: null, timedOut: false, spawnError: String(error?.message || error),
-        output: '', outputTail: '', durationMs: Date.now() - started,
-      });
-      return;
-    }
-    let output = '';
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { child.kill('SIGKILL'); } catch { /* already gone */ }
-      resolvePromise({
-        exit: null, timedOut: true, spawnError: null, output,
-        outputTail: output.split('\n').slice(-40).join('\n'),
-        durationMs: Date.now() - started,
-      });
-    }, timeoutMs);
-    timer.unref?.();
-    child.stdout?.on('data', (chunk) => { output += String(chunk); });
-    child.stderr?.on('data', (chunk) => { output += String(chunk); });
-    child.on('error', (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise({
-        exit: null, timedOut: false, spawnError: String(error?.message || error),
-        output, outputTail: output.split('\n').slice(-40).join('\n'),
-        durationMs: Date.now() - started,
-      });
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise({
-        exit: code, timedOut: false, spawnError: null, output,
-        outputTail: output.split('\n').slice(-40).join('\n'),
-        durationMs: Date.now() - started,
-      });
-    });
+export async function runCommandAsync(argv, cwd, timeoutMs = LIVE_CLAIM_CHECK_TIMEOUT_MS, options = {}) {
+  const started = Date.now();
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_TEST_WORKER_ID;
+  // M22 slice 20 (#293): the replay timer wrapped huge/NaN timeouts
+  // to ~1ms (instant false timeout), retained output without bound,
+  // and killed only the direct child on timeout. Bounded runner:
+  // timeout resolved without coercion and clamped, retained output
+  // capped per stream (kill + spawnError, so the verdict reads
+  // unknown rather than matching a truncated replay), process-group
+  // kill, stdin ignored.
+  const maxOutputBytes = resolveBoundedMaxOutputBytes(options.maxOutputBytes);
+  const result = await runBoundedProcess(argv[0], argv.slice(1), {
+    cwd,
+    env,
+    timeoutMs: resolveBoundedTimeoutMs(timeoutMs, LIVE_CLAIM_CHECK_TIMEOUT_MS),
+    maxOutputBytes,
   });
+  const output = `${result.stdout || ''}${result.stderr || ''}`;
+  return {
+    exit: result.timedOut ? null : result.status,
+    timedOut: result.timedOut === true,
+    spawnError: result.error
+      ? String(result.error.message || result.error)
+      : (result.outputLimitExceeded ? `replay output exceeded ${maxOutputBytes} bytes` : null),
+    outputLimitExceeded: result.outputLimitExceeded === true,
+    output,
+    outputTail: output.split('\n').slice(-40).join('\n'),
+    durationMs: Date.now() - started,
+  };
 }
 
 /**

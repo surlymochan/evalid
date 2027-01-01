@@ -210,6 +210,33 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     })),
   };
 
+  // M22 slice 20 (#293): the v1-v3 policies never covered the
+  // deterministic atom execution bounds (registry timeout_ms /
+  // max_output_bytes / kill_after_ms) — raising an atom timeout
+  // mid-change left every digest unchanged. The v4 policy covers
+  // them with the same migration semantics as v2/v3: a stored stamp
+  // without v4 is accepted once and re-stamped, a present-but-
+  // different v4 stops loud.
+  const atomBounds = (atomId) => {
+    const def = registry.atoms?.[atomId] || {};
+    return {
+      timeout_ms: def.timeout_ms ?? null,
+      max_output_bytes: def.max_output_bytes ?? null,
+      kill_after_ms: def.kill_after_ms ?? null,
+    };
+  };
+  const executionPolicyV4 = {
+    version: 4,
+    phases: phases.map((phase) => ({
+      id: phase.id,
+      atoms: (phase?.atoms || []).map((atomRef) => ({
+        id: atomRef.id,
+        ...atomBounds(atomRef.id),
+      })),
+      gate_bounds: phase?.gate?.atom ? atomBounds(phase.gate.atom) : null,
+    })),
+  };
+
   return {
     ...body,
     workflow_path: workflowPath ? resolve(workflowPath) : null,
@@ -220,5 +247,7 @@ export function buildWorkflowManifest({ workflowPath = null, workflow = {}, phas
     execution_policy_v2_digest: hashPayload(executionPolicyV2),
     execution_policy_v3: executionPolicyV3,
     execution_policy_v3_digest: hashPayload(executionPolicyV3),
+    execution_policy_v4: executionPolicyV4,
+    execution_policy_v4_digest: hashPayload(executionPolicyV4),
   };
 }
