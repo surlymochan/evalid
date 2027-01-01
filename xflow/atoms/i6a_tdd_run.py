@@ -41,12 +41,13 @@ def main():
 
     start = time.time()
     timed_out = False
+    output_limit_exceeded = False
     try:
-        result = subprocess.run(
+        # M22 slice 21 (#295): bounded runner — process-group kill on
+        # timeout, stdin DEVNULL, per-stream output cap.
+        result = tdd_lib.run_bounded(
             args.test_command,
             shell=True,
-            capture_output=True,
-            text=True,
             cwd=args.project_root,
             timeout=300,
             env=tdd_lib.test_env(),
@@ -55,11 +56,12 @@ def main():
         stdout = result.stdout or ''
         stderr = result.stderr or ''
         exit_code = result.returncode
-    except subprocess.TimeoutExpired:
+        output_limit_exceeded = bool(getattr(result, 'output_limit_exceeded', False))
+    except subprocess.TimeoutExpired as exc:
         timed_out = True
         elapsed = 300
-        stdout = ''
-        stderr = 'TIMEOUT after 300s'
+        stdout = exc.output or ''
+        stderr = exc.stderr or 'TIMEOUT after 300s'
         exit_code = -1
 
     passed = exit_code == 0
@@ -83,7 +85,8 @@ def main():
         'file_hashes': file_hashes,
         'snapshot_scope': snapshot_scope,
         'install': tdd_lib.seal_install_record(project),
-        'failure_kind': 'timeout' if timed_out else tdd_lib.classify_output(combined, passed),
+        'failure_kind': 'timeout' if timed_out else ('output_limit_exceeded' if output_limit_exceeded else tdd_lib.classify_output(combined, passed)),
+        'output_limit_exceeded': output_limit_exceeded,
         'recorded_at': datetime.now(timezone.utc).isoformat(),
     }
     proof['binding'] = tdd_lib.compute_binding(proof)

@@ -669,6 +669,88 @@ def write_evidence(evidence):
 # CLI: run pytest under the plugin, then judge the evidence
 # ---------------------------------------------------------------------------
 
+def _run_bounded(command, cwd, env, timeout, capture):
+    """subprocess.run with hard bounds (M22 slice 21, #295): own
+    process group (timeout/output-cap kills reach grandchildren),
+    stdin DEVNULL, per-stream retained-output cap. Timeout or cap
+    breach returns exit -1 instead of raising, so the caller's
+    no-evidence path reports i6d_error."""
+    import signal
+    import threading
+    import time
+
+    cap = 64 * 1024 * 1024
+    proc = subprocess.Popen(
+        command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        start_new_session=True,
+    )
+    retained = {"stdout": bytearray(), "stderr": bytearray()}
+    seen = {"stdout": 0, "stderr": 0}
+    breached = {"hit": False}
+
+    def kill_group(sig):
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.send_signal(sig)
+            except (ProcessLookupError, OSError):
+                pass
+
+    def drain(name, stream):
+        while True:
+            try:
+                chunk = os.read(stream.fileno(), 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            seen[name] += len(chunk)
+            room = cap - len(retained[name])
+            if room > 0:
+                retained[name] += chunk[:room]
+            if seen[name] > cap and not breached["hit"]:
+                breached["hit"] = True
+                kill_group(signal.SIGTERM)
+                timer = threading.Timer(
+                    2.0, lambda: proc.poll() is None and kill_group(signal.SIGKILL))
+                timer.daemon = True
+                timer.start()
+
+    readers = []
+    if capture:
+        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            thread = threading.Thread(target=drain, args=(name, stream), daemon=True)
+            thread.start()
+            readers.append(thread)
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        kill_group(signal.SIGTERM)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            kill_group(signal.SIGKILL)
+            proc.wait()
+    deadline = time.monotonic() + 0.5
+    for thread in readers:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(thread.is_alive() for thread in readers):
+        kill_group(signal.SIGKILL)
+        for thread in readers:
+            thread.join(timeout=2.0)
+    returncode = -1 if (timed_out or breached["hit"]) else proc.returncode
+    return subprocess.CompletedProcess(
+        command, returncode,
+        bytes(retained["stdout"]).decode("utf-8", errors="replace") if capture else None,
+        bytes(retained["stderr"]).decode("utf-8", errors="replace") if capture else None,
+    )
+
+
 def _pytest_available(pytest_python):
     """True when ``pytest_python`` can import pytest."""
     try:
@@ -915,11 +997,17 @@ def run_gate(*, root, output, pytest_python, pytest_args,
                     # so pytest's own session output must not leak onto stdout. Capture
                     # it; the evidence JSON carries the verdict, and the tail is only
                     # surfaced when no evidence was written.
-                    if atom_mode:
-                        proc = subprocess.run(command, cwd=root, env=env,
-                                              capture_output=True, text=True)
-                    else:
-                        proc = subprocess.run(command, cwd=root, env=env)
+                    # M22 slice 21 (#295): bounded runner — this was
+                    # the one verify subprocess with no timeout at
+                    # all (600s, matching the node half above) and
+                    # unbounded retained output in atom mode. A
+                    # timeout returns exit -1 and no evidence, which
+                    # the existing path below reports as i6d_error.
+                    # Self-contained on purpose: the audit gate runs
+                    # this file from a scratch tree that may not
+                    # carry tdd_lib beside it.
+                    proc = _run_bounded(command, cwd=root, env=env,
+                                        timeout=600, capture=atom_mode)
                 except OSError as exc:
                     py_evidence = _skipped_side_evidence(
                         "i6d_assertion_execution", VERSION, root, "pytestExit",

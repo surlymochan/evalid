@@ -27,8 +27,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -1083,16 +1086,135 @@ def test_env():
     return env
 
 
-def run_shell(command: str, cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
+# M22 slice 21 (#295): the Python verify surfaces ran subprocess.run
+# with capture_output and no other bounds — a timeout killed only the
+# shell (a backgrounded grandchild survived the verdict and kept
+# writing), retained output was unbounded (80MB probe; the tail
+# truncation applies only after the whole flood is buffered), and
+# stdin was inherited from the driver. Slices 19-20 bounded the JS
+# surfaces the same way; this is the shared Python runner: own
+# session/process group so kills reach grandchildren, stdin DEVNULL,
+# per-stream retained-output cap (kill past the cap, fail loud),
+# SIGTERM -> SIGKILL group kill on timeout. The TimeoutExpired
+# contract existing callers catch is preserved, with the retained
+# output attached.
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+_KILL_GRACE_S = 2.0
+_DRAIN_GRACE_S = 0.5
+
+
+def _kill_group(proc, sig):
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+        return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.send_signal(sig)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def run_bounded(command, cwd=None, timeout=120, env=None, shell=False,
+                capture=True, max_output_bytes=MAX_OUTPUT_BYTES,
+                raise_on_timeout=True):
+    """Run a command with hard time/output bounds.
+
+    Returns a CompletedProcess (text stdout/stderr when capture) with
+    ``timed_out`` / ``output_limit_exceeded`` attributes. On timeout
+    raises subprocess.TimeoutExpired unless raise_on_timeout is
+    False, in which case returncode is -1. Past the per-stream
+    output cap the process group is killed and returncode is -1:
+    a flooding command fails loud instead of buffering unbounded.
+    """
+    proc = subprocess.Popen(
         command,
-        shell=True,
+        shell=shell,
         cwd=cwd,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        env=test_env(),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        start_new_session=True,
     )
+    retained = {"stdout": bytearray(), "stderr": bytearray()}
+    seen = {"stdout": 0, "stderr": 0}
+    state = {"output_limit_exceeded": False}
+
+    def drain(name, stream):
+        while True:
+            try:
+                chunk = os.read(stream.fileno(), 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            seen[name] += len(chunk)
+            room = max_output_bytes - len(retained[name])
+            if room > 0:
+                retained[name] += chunk[:room]
+            if seen[name] > max_output_bytes and not state["output_limit_exceeded"]:
+                state["output_limit_exceeded"] = True
+                _kill_group(proc, signal.SIGTERM)
+                # A SIGTERM-ignoring flooder must not ride out the
+                # full timeout in proc.wait below.
+                timer = threading.Timer(
+                    _KILL_GRACE_S,
+                    lambda: proc.poll() is None and _kill_group(proc, signal.SIGKILL),
+                )
+                timer.daemon = True
+                timer.start()
+
+    readers = []
+    if capture:
+        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            thread = threading.Thread(target=drain, args=(name, stream), daemon=True)
+            thread.start()
+            readers.append(thread)
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, signal.SIGKILL)
+            proc.wait()
+    if state["output_limit_exceeded"] and proc.poll() is None:
+        try:
+            proc.wait(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, signal.SIGKILL)
+            proc.wait()
+    # A backgrounded grandchild can hold the pipes after the direct
+    # child exits; give buffered output a short drain grace, then
+    # kill the group so the bound is not the grandchild's lifetime.
+    deadline = time.monotonic() + _DRAIN_GRACE_S
+    for thread in readers:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(thread.is_alive() for thread in readers):
+        _kill_group(proc, signal.SIGKILL)
+        for thread in readers:
+            thread.join(timeout=_KILL_GRACE_S)
+
+    stdout = bytes(retained["stdout"]).decode("utf-8", errors="replace") if capture else None
+    stderr = bytes(retained["stderr"]).decode("utf-8", errors="replace") if capture else None
+    if timed_out and raise_on_timeout:
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+    returncode = proc.returncode
+    if timed_out or state["output_limit_exceeded"]:
+        returncode = -1
+    result = subprocess.CompletedProcess(command, returncode, stdout, stderr)
+    result.timed_out = timed_out
+    result.output_limit_exceeded = state["output_limit_exceeded"]
+    return result
+
+
+def run_shell(command: str, cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
+    return run_bounded(command, cwd=cwd, timeout=timeout, env=test_env(), shell=True)
 
 
 def reexec_snapshot(destination: Path, command: str, timeout: int = 120, install: dict | None = None):
