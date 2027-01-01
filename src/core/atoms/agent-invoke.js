@@ -20,6 +20,14 @@ const ROOT = resolve(import.meta.dirname, '..', '..', '..');
 const DEFAULT_CODEX_MODEL = 'gpt-5.4';
 const DEFAULT_AGENT_TIMEOUT_MS = 300_000;
 const DEFAULT_HEAVY_CLI_TIMEOUT_MS = 1_800_000;
+// M22 slice 19 (#291): Node timers wrap above 2^31-1 ms to ~1ms, so
+// a huge timeout_ms killed the agent instantly instead of bounding
+// it; retained CLI output had no cap at all (the python/shell atom
+// branches cap at 64MB maxBuffer) and a runaway CLI OOMed the
+// driver. Both bounds are explicit now.
+const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_MAX_CLI_OUTPUT_BYTES = 64 * 1024 * 1024;
+const KNOWN_ADAPTERS = new Set(['codex_cli', 'claude_cli', 'pencil_cli', 'stub']);
 
 export default async function agentInvoke(args, context) {
   const { workflow, phase, projectRoot, changeId, atomDef } = context;
@@ -30,6 +38,22 @@ export default async function agentInvoke(args, context) {
   const stubCfg = resolveStubConfig(atomDef.stub_config || {}, args.mode || null);
   const atomId = atomDef.id || context._atomId || args.atom_id || 'agent_invoke';
   const adapterResolution = resolveAdapter(atomDef, phase, projectRoot, expectedArtifact, stubCfg);
+  // M22 slice 19 (#291): an unknown adapter name (a typo like
+  // "claude" for "claude_cli") fell through to the stub path and
+  // returned ok:true task_queued — the phase completed with no
+  // agent run and no turns reported. Fail loud before any task or
+  // artifact side effect; explicit "stub"/"auto" keep their meaning.
+  if (!KNOWN_ADAPTERS.has(adapterResolution.adapter)) {
+    return {
+      ok: false,
+      status: 'invalid_adapter',
+      adapter: adapterResolution.adapter,
+      adapter_reason: adapterResolution.reason || null,
+      expected_artifact: expectedArtifact,
+      error: `unknown agent adapter ${JSON.stringify(adapterResolution.adapter)}; `
+        + 'expected one of auto, codex_cli, claude_cli, pencil_cli, stub',
+    };
+  }
 
   const promptText = resolvePrompt(atomDef, phase, changeId, changeDir, expectedArtifact, renderAuxiliaryOutputs(stubCfg, changeId, projectRoot));
 
@@ -113,6 +137,7 @@ export default async function agentInvoke(args, context) {
   // bound, exactly what the phase budget exists to stop.
   const retries = sanitizeAgentRetries(agentCfg.retries);
   const retryDelayMs = sanitizeAgentMs(agentCfg.retry_delay_ms, 0);
+  const maxOutputBytes = sanitizeMaxOutputBytes(agentCfg.max_output_bytes);
   if (adapterResolution.adapter === 'codex_cli') {
     const result = await runWithRetry('codex', runCodexExec, promptText, {
       cwd: projectRoot,
@@ -120,6 +145,7 @@ export default async function agentInvoke(args, context) {
       killAfterMs,
       retries,
       retryDelayMs,
+      maxOutputBytes,
       changeDir,
       expectedArtifact: artifactPath,
       model: agentCfg.model || process.env.XFLOW_CODEX_MODEL || DEFAULT_CODEX_MODEL,
@@ -144,6 +170,7 @@ export default async function agentInvoke(args, context) {
       killAfterMs,
       retries,
       retryDelayMs,
+      maxOutputBytes,
       changeDir,
       expectedArtifact: artifactPath,
       projectRoot,
@@ -167,6 +194,7 @@ export default async function agentInvoke(args, context) {
       killAfterMs,
       retries,
       retryDelayMs,
+      maxOutputBytes,
       changeDir,
       expectedArtifact: artifactPath,
       phaseId: phase?.id || '',
@@ -494,12 +522,21 @@ function pathInsideProject(projectRoot, target) {
 
 async function runProc(cmd, args, opts) {
   return new Promise((resolve, reject) => {
+    // M22 slice 19 (#291): own process group on POSIX so a timeout /
+    // early-exit / output-limit kill reaches the whole tree — killing
+    // only the direct child let a backgrounded grandchild keep
+    // burning (and hold the stdout pipe, so close waited on it).
     const child = spawn(cmd, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: opts.cwd,
+      detached: process.platform !== 'win32',
     });
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const maxOutputBytes = opts.maxOutputBytes || DEFAULT_MAX_CLI_OUTPUT_BYTES;
+    let outputLimitExceeded = false;
     let timedOut = false;
     let settled = false;
     let forceKilled = false;
@@ -508,9 +545,50 @@ async function runProc(cmd, args, opts) {
     let timeoutHandle = null;
     let killHandle = null;
     let artifactPollHandle = null;
+    const killTree = (signal) => {
+      if (process.platform !== 'win32' && child.pid) {
+        try { process.kill(-child.pid, signal); return; } catch { /* group gone; fall through */ }
+      }
+      try { child.kill(signal); } catch { /* already gone */ }
+    };
+    const scheduleForceKill = () => {
+      const killAfterMs = opts.killAfterMs || 2_000;
+      if (killHandle) clearTimeout(killHandle);
+      killHandle = setTimeout(() => {
+        if (settled) return;
+        forceKilled = true;
+        stderr += `\n[agent_invoke] force killed after ${killAfterMs}ms grace period`;
+        killTree('SIGKILL');
+      }, killAfterMs);
+    };
+    // M22 slice 19 (#291): retained output is capped per stream;
+    // past the cap the run is killed and fails loud instead of
+    // buffering a runaway CLI into driver memory. Chunks keep
+    // draining (discarded) so the pipe never deadlocks the kill.
+    const noteOutput = (stream, chunk) => {
+      const bytes = chunk.length;
+      if (stream === 'stdout') stdoutBytes += bytes; else stderrBytes += bytes;
+      const seen = stream === 'stdout' ? stdoutBytes : stderrBytes;
+      if (seen <= maxOutputBytes) {
+        if (stream === 'stdout') stdout += chunk.toString(); else stderr += chunk.toString();
+        return true;
+      }
+      const room = maxOutputBytes - (seen - bytes);
+      if (room > 0) {
+        const kept = chunk.subarray(0, room).toString();
+        if (stream === 'stdout') stdout += kept; else stderr += kept;
+      }
+      if (!outputLimitExceeded) {
+        outputLimitExceeded = true;
+        stderr += `\n[agent_invoke] ${stream} exceeded ${maxOutputBytes} bytes; killing agent process`;
+        killTree('SIGTERM');
+        scheduleForceKill();
+      }
+      return false;
+    };
     child.stdout.on('data', (d) => {
-      stdout += d.toString();
-      if (opts.onData) {
+      const withinCap = noteOutput('stdout', d);
+      if (withinCap && opts.onData) {
         try {
           opts.onData(d);
         } catch {
@@ -518,7 +596,7 @@ async function runProc(cmd, args, opts) {
         }
       }
     });
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.stderr.on('data', (d) => { noteOutput('stderr', d); });
     child.on('error', (error) => {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (killHandle) clearTimeout(killHandle);
@@ -531,7 +609,7 @@ async function runProc(cmd, args, opts) {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (killHandle) clearTimeout(killHandle);
       if (artifactPollHandle) clearInterval(artifactPollHandle);
-      resolve({ code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact: resolvedArtifact });
+      resolve({ code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact: resolvedArtifact });
     });
     if (opts.expectedArtifact && opts.earlyArtifactExit !== false) {
       const artifactPollMs = opts.artifactPollMs || 100;
@@ -550,15 +628,8 @@ async function runProc(cmd, args, opts) {
         }
         earlyArtifactExit = true;
         stderr += '\n[agent_invoke] valid artifact detected before process exit; stopping agent process early';
-        child.kill('SIGTERM');
-        const killAfterMs = opts.killAfterMs || 2_000;
-        if (killHandle) clearTimeout(killHandle);
-        killHandle = setTimeout(() => {
-          if (settled) return;
-          forceKilled = true;
-          stderr += `\n[agent_invoke] force killed after ${killAfterMs}ms grace period`;
-          child.kill('SIGKILL');
-        }, killAfterMs);
+        killTree('SIGTERM');
+        scheduleForceKill();
       }, artifactPollMs);
     }
     if (opts.timeoutMs > 0) {
@@ -566,15 +637,9 @@ async function runProc(cmd, args, opts) {
         if (settled) return;
         timedOut = true;
         stderr += `\n[agent_invoke] timed out after ${opts.timeoutMs}ms`;
-        child.kill('SIGTERM');
-        const killAfterMs = opts.killAfterMs || 2_000;
-        killHandle = setTimeout(() => {
-          if (settled) return;
-          forceKilled = true;
-          stderr += `\n[agent_invoke] force killed after ${killAfterMs}ms grace period`;
-          child.kill('SIGKILL');
-        }, killAfterMs);
-      }, opts.timeoutMs);
+        killTree('SIGTERM');
+        scheduleForceKill();
+      }, Math.min(opts.timeoutMs, MAX_TIMER_MS));
     }
     // An agent CLI may exit without reading stdin (e.g. it fails fast or ignores the prompt pipe).
     // Writing to the closed pipe then raises EPIPE asynchronously; the exit handler reports the real result.
@@ -587,13 +652,34 @@ async function runProc(cmd, args, opts) {
   });
 }
 
+function readFreshArtifactJson(expectedPath, baseline = null) {
+  if (existsSync(expectedPath) && artifactChanged(expectedPath, baseline)) {
+    try { return JSON.parse(readFileSync(expectedPath, 'utf8')); } catch { return null; }
+  }
+  return null;
+}
+
 async function resolveOutputJson(expectedPath, timeoutMs, baseline = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (existsSync(expectedPath) && artifactChanged(expectedPath, baseline)) {
-      try { return JSON.parse(readFileSync(expectedPath, 'utf8')); } catch { }
-    }
+    const output = readFreshArtifactJson(expectedPath, baseline);
+    if (output != null) return output;
     await new Promise((r) => setTimeout(r, 500));
+  }
+  return null;
+}
+
+// M22 slice 19 (#291): the 10s post-exit artifact wait ran after
+// every attempt — a CLI that exited non-zero (or reported a CLI
+// error, or timed out with no fresh artifact at close) cannot be
+// recovered by a late artifact, so the wait was pure burn,
+// multiplied by retries. Only a clean exit still waits (artifact
+// flush lag); every other outcome reads the artifact once, now.
+async function settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact, artifactBaseline }) {
+  const immediate = artifact || readFreshArtifactJson(expectedArtifact, artifactBaseline);
+  if (immediate != null) return immediate;
+  if (code === 0 && !outputLimitExceeded && !extractCliError(stdout)) {
+    return resolveOutputJson(expectedArtifact, 10_000, artifactBaseline);
   }
   return null;
 }
@@ -607,25 +693,25 @@ async function runCodexExec(prompt, opts) {
   const sink = createAgentStreamSink(opts);
   const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
-    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
+    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact: opts.expectedArtifact, artifactBaseline });
     let timedOutRecovered = false;
     if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
-    if (output && !artifactReportsFailure(output) && timedOut) {
+    if (output && !artifactReportsFailure(output) && timedOut && !outputLimitExceeded) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && !artifactReportsFailure(output) && earlyArtifactExit) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !outputLimitExceeded) {
       code = 0;
       signal = null;
     }
-    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit };
+    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
   } finally {
     if (sink) await sink.close().catch(() => {});
   }
@@ -635,28 +721,28 @@ async function runClaudeCli(prompt, opts) {
   const sink = createAgentStreamSink(opts);
   const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
-    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, artifact } = await runProc('claude', [
+    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('claude', [
       '-p', '--dangerously-skip-permissions', '--no-session-persistence',
       '--output-format', 'stream-json', '--verbose', prompt,
-    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = artifact || await resolveOutputJson(opts.expectedArtifact, 10_000, artifactBaseline);
+    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact: opts.expectedArtifact, artifactBaseline });
     let timedOutRecovered = false;
     if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
-    if (output && !artifactReportsFailure(output) && timedOut) {
+    if (output && !artifactReportsFailure(output) && timedOut && !outputLimitExceeded) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && !artifactReportsFailure(output) && earlyArtifactExit) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !outputLimitExceeded) {
       code = 0;
       signal = null;
     }
-    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit };
+    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
   } finally {
     if (sink) await sink.close().catch(() => {});
   }
@@ -677,22 +763,23 @@ async function runPencilCli(prompt, opts) {
     args.push('--export', opts.previewArtifact, '--export-type', 'png');
   }
   const artifactBaseline = artifactStamp(outputPath);
-  let { code, signal, stdout, stderr, timedOut, forceKilled } = await runProc('pencil', args, {
+  let { code, signal, stdout, stderr, timedOut, forceKilled, outputLimitExceeded } = await runProc('pencil', args, {
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs,
     killAfterMs: opts.killAfterMs,
+    maxOutputBytes: opts.maxOutputBytes,
     input: '',
   });
   const artifact = resolvePencilArtifact(outputPath, opts, { requirePreview: code !== 0 || timedOut });
   let artifactRecovered = false;
-  if (artifact && (code !== 0 || timedOut) && artifactChanged(outputPath, artifactBaseline)) {
+  if (artifact && (code !== 0 || timedOut) && !outputLimitExceeded && artifactChanged(outputPath, artifactBaseline)) {
     artifactRecovered = true;
     code = 0;
     signal = null;
     timedOut = false;
     stderr += '\n[agent_invoke] valid pencil artifact detected despite CLI failure; accepting artifact output';
   }
-  return { code, signal, stdout, stderr, artifact, timedOut, forceKilled, artifactRecovered };
+  return { code, signal, stdout, stderr, artifact, timedOut, forceKilled, artifactRecovered, outputLimitExceeded };
 }
 
 function resolvePencilArtifact(outputPath, opts, { requirePreview = false } = {}) {
@@ -733,6 +820,9 @@ async function runWithRetry(label, runner, prompt, opts) {
 }
 
 function shouldRetry(result) {
+  // M22 slice 19 (#291): a runaway-output kill is deterministic —
+  // retrying it just burns the same flood again per attempt.
+  if (result.outputLimitExceeded) return false;
   if (result.timedOut) return true;
   return result.code !== 0 || result.cli_error === true;
 }
@@ -764,6 +854,14 @@ function sanitizeAgentRetries(value) {
   return Math.min(MAX_AGENT_RETRIES, Math.floor(parsed));
 }
 
+function sanitizeMaxOutputBytes(value) {
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_MAX_CLI_OUTPUT_BYTES;
+  }
+  return Math.min(DEFAULT_MAX_CLI_OUTPUT_BYTES, Math.max(1024, Math.floor(parsed)));
+}
+
 function sanitizeAgentMs(value, fallback) {
   const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed < 0) return fallback;
@@ -785,9 +883,22 @@ function extractCliUsage(stdout) {
     total_cost_usd: 0,
   };
   const num = (value) => {
+    // M22 slice 19 (#291): a non-finite usage report (JSON 1e400
+    // parses to Infinity) dropped to 0 and evaded the reported-
+    // turns cap — the phase-cost reading (slice 9/11) is huge,
+    // capped so sums stay JSON-representable.
+    if (value === Infinity) return Number.MAX_SAFE_INTEGER;
+    if (typeof value === 'string' && /^[+]?Infinity$/.test(value.trim())) {
+      return Number.MAX_SAFE_INTEGER;
+    }
     const parsed = typeof value === 'string' && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(value.trim())
       ? Number(value.trim()) : value;
-    return typeof parsed === 'number' && Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    if (parsed === Infinity) return Number.MAX_SAFE_INTEGER;
+    return typeof parsed === 'number' && Number.isFinite(parsed) && parsed > 0
+      ? Math.min(parsed, Number.MAX_SAFE_INTEGER) : 0;
+  };
+  const addCapped = (acc, key, value) => {
+    acc[key] = Math.min(Number.MAX_SAFE_INTEGER, acc[key] + value);
   };
   for (const line of String(stdout || '').split('\n')) {
     const trimmed = line.trim();
@@ -796,19 +907,19 @@ function extractCliUsage(stdout) {
     try { payload = JSON.parse(trimmed); } catch { continue; }
     if (!payload || typeof payload !== 'object') continue;
     if (payload.type === 'result') {
-      usage.turns += num(payload.num_turns);
-      usage.total_cost_usd += num(payload.total_cost_usd);
+      addCapped(usage, 'turns', num(payload.num_turns));
+      addCapped(usage, 'total_cost_usd', num(payload.total_cost_usd));
       const u = payload.usage || {};
-      usage.input_tokens += num(u.input_tokens);
-      usage.output_tokens += num(u.output_tokens);
-      usage.cache_read_input_tokens += num(u.cache_read_input_tokens);
-      usage.cache_creation_input_tokens += num(u.cache_creation_input_tokens);
+      addCapped(usage, 'input_tokens', num(u.input_tokens));
+      addCapped(usage, 'output_tokens', num(u.output_tokens));
+      addCapped(usage, 'cache_read_input_tokens', num(u.cache_read_input_tokens));
+      addCapped(usage, 'cache_creation_input_tokens', num(u.cache_creation_input_tokens));
     } else if (payload.type === 'turn.completed') {
-      usage.turns += 1;
+      addCapped(usage, 'turns', 1);
       const u = payload.usage || {};
-      usage.input_tokens += num(u.input_tokens);
-      usage.output_tokens += num(u.output_tokens);
-      usage.cache_read_input_tokens += num(u.cached_input_tokens);
+      addCapped(usage, 'input_tokens', num(u.input_tokens));
+      addCapped(usage, 'output_tokens', num(u.output_tokens));
+      addCapped(usage, 'cache_read_input_tokens', num(u.cached_input_tokens));
     }
   }
   return usage;
@@ -816,11 +927,13 @@ function extractCliUsage(stdout) {
 
 function finalizeAttemptSeries(label, attempts) {
   const last = attempts[attempts.length - 1] || {};
-  const succeeded = last.code === 0 && !last.timedOut && last.cli_error !== true;
+  const succeeded = last.code === 0 && !last.timedOut && last.cli_error !== true && !last.outputLimitExceeded;
   const retriesUsed = Math.max(0, attempts.length - 1);
   const attemptUsage = attempts.map((attempt) => extractCliUsage(attempt.stdout));
   const totalUsage = attemptUsage.reduce((acc, usage) => {
-    for (const key of Object.keys(acc)) acc[key] += usage[key] || 0;
+    for (const key of Object.keys(acc)) {
+      acc[key] = Math.min(Number.MAX_SAFE_INTEGER, acc[key] + (usage[key] || 0));
+    }
     return acc;
   }, {
     turns: 0, input_tokens: 0, output_tokens: 0,
@@ -841,9 +954,10 @@ function finalizeAttemptSeries(label, attempts) {
     ...usageFields,
     timed_out: last.timedOut === true,
     force_killed: last.forceKilled === true,
+    output_limit_exceeded: last.outputLimitExceeded === true,
     attempts: attempts.length,
     retries_used: retriesUsed,
-    attempt_results: attempts.map(({ attempt, code, signal, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered }, index) => ({
+    attempt_results: attempts.map(({ attempt, code, signal, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered, outputLimitExceeded }, index) => ({
       attempt,
       code,
       signal: signal || null,
@@ -852,6 +966,7 @@ function finalizeAttemptSeries(label, attempts) {
       timed_out_recovered: timedOutRecovered === true,
       early_artifact_exit: earlyArtifactExit === true,
       artifact_recovered: artifactRecovered === true,
+      output_limit_exceeded: outputLimitExceeded === true,
       ...Object.fromEntries(
         Object.entries(attemptUsage[index]).filter(([, value]) => value > 0)),
     })),
@@ -905,9 +1020,16 @@ function readPositiveIntegerEnv(name) {
 }
 
 function positiveInteger(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return Math.floor(n);
+  // M22 slice 19 (#291): only a real number or a plain numeric
+  // string counts — Number() turned true into a 1ms timeout and
+  // [5000] into 5000. The result is clamped to the Node timer max
+  // so a huge configured timeout bounds the agent instead of
+  // wrapping to ~1ms and killing it instantly.
+  const parsed = typeof value === 'string'
+    && /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(value.trim())
+    ? Number(value.trim()) : value;
+  if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(MAX_TIMER_MS, Math.floor(parsed));
 }
 
 function autoCliRuntimeEnabled(atomDef) {

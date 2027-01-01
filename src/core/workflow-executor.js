@@ -155,6 +155,13 @@
  * after auto mode ends; a symlinked .as-xflow state dir is
  * refused; dangling-symlink artifacts are not written through;
  * rerun/atom ids cannot traverse outside their directories.
+ * M22 slice 19 (#291): agent_invoke execution bounds — timeout
+ * config clamped to the timer max (no 1ms wrap, no boolean/array
+ * coercion), unknown adapters fail loud instead of stubbing ok,
+ * the post-exit artifact wait only runs when the outcome can
+ * still change, timeout/early-exit/output-limit kills reach the
+ * whole process group, retained CLI output is capped (kill +
+ * fail loud, no retry), and non-finite CLI usage reads huge.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -2048,6 +2055,7 @@ export class WorkflowExecutor {
         signal: finalOutput.signal || null,
         timed_out: finalOutput.timed_out === true,
         force_killed: finalOutput.force_killed === true,
+        output_limit_exceeded: finalOutput.output_limit_exceeded === true,
         attempts: finalOutput.attempts || null,
         retries_used: finalOutput.retries_used || null,
         error: finalOutput.error || null,

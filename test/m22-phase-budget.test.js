@@ -20,6 +20,7 @@ import { extractTokenUsage } from '../src/core/phase-cost.js';
 import { prepareWorkflowRerun } from '../src/core/workflow-rerun.js';
 import { loadWorkflowState, saveWorkflowState } from '../src/core/workflow-state.js';
 import { load as loadWorkflow } from '../src/core/workflow-loader.js';
+import { resolveAgentTimeoutMs } from '../src/core/atoms/agent-invoke.js';
 
 // M22 slice 1 (#255): hard phase-budget enforcement.
 // - execute / tdd-green / verify-consistency carry fail_loud budgets:
@@ -3251,6 +3252,177 @@ describe('M22 slice 18 audit fixes (#289)', () => {
         module: resolve(projectRoot, 'a.mjs') } } };
       await assert.rejects(() => make18(projectRoot, registry, phase18()).run(), /atom_failed/);
     } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('M22 slice 19 audit fixes (#291)', () => {
+  const phase19 = (over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: 'A.one' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make19(projectRoot, registry, phase, input = {}) {
+    seedChange(projectRoot, 'chg-m22s19');
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: Array.isArray(phase) ? phase : [phase], registry,
+      projectRoot, changeId: 'chg-m22s19',
+      input: { remote_available: true, ...input }, exitOnFailure: false,
+    });
+  }
+  function agentRegistry19(projectRoot, script, agentConfig = {}) {
+    const fakeBin = resolve(projectRoot, 'bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(resolve(fakeBin, 'claude'), script, 'utf8');
+    chmodSync(resolve(fakeBin, 'claude'), 0o755);
+    return { atoms: { 'A.one': {
+      track: 'heavy', type: 'agent_invoke',
+      module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+      agent_config: { adapter: 'claude_cli', timeout_ms: 10000, ...agentConfig },
+      expected_artifact: 'specs/changes/${change_id}/artifact.json',
+      prompt: 'fake agent task',
+    } } };
+  }
+
+  test('agent timeout config is clamped and not coerced', () => {
+    const saved = {};
+    for (const key of ['XFLOW_AGENT_TIMEOUT_MS', 'XFLOW_CLAUDE_TIMEOUT_MS']) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    try {
+      // Above the Node timer max the timer wraps to ~1ms.
+      assert.equal(resolveAgentTimeoutMs({ timeout_ms: 9999999999 }, 'claude_cli'), 2147483647);
+      assert.equal(resolveAgentTimeoutMs({ timeout_ms: '9999999999' }, 'claude_cli'), 2147483647);
+      // Malformed forms fall back instead of Number()-coercing.
+      assert.equal(resolveAgentTimeoutMs({ timeout_ms: true }, 'claude_cli'), 1800000);
+      assert.equal(resolveAgentTimeoutMs({ timeout_ms: [5000] }, 'claude_cli'), 1800000);
+      assert.equal(resolveAgentTimeoutMs({ timeout_ms: '600000' }, 'claude_cli'), 600000);
+      process.env.XFLOW_CLAUDE_TIMEOUT_MS = '9999999999';
+      assert.equal(resolveAgentTimeoutMs({}, 'claude_cli'), 2147483647);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test('unknown agent adapter fails loud instead of stubbing ok', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-adapter-'));
+    try {
+      const registry = agentRegistry19(projectRoot, '#!/bin/sh\nexit 0\n', { adapter: 'claude' });
+      await assert.rejects(() => make19(projectRoot, registry, phase19()).run(), /atom_failed/);
+      assert.equal(existsSync(resolve(
+        projectRoot, 'specs', 'changes', 'chg-m22s19', 'artifact.json')), false);
+      assert.equal(existsSync(resolve(
+        projectRoot, '.as-xflow', 'pending-tasks', 'execute.A.one.json')), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('decided CLI outcomes do not burn the 10s artifact wait per attempt', async () => {
+    const originalPath = process.env.PATH || '';
+    try {
+      // Non-zero exit, no artifact, retries: 3 attempts, no 10s waits.
+      const failRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-wait-'));
+      try {
+        const registry = agentRegistry19(failRoot, [
+          '#!/bin/sh',
+          'echo x >> "$PWD/count.txt"',
+          'exit 1',
+        ].join('\n'), { retries: 2 });
+        process.env.PATH = `${resolve(failRoot, 'bin')}:${originalPath}`;
+        const started = Date.now();
+        await assert.rejects(() => make19(failRoot, registry, phase19()).run(), /atom_failed/);
+        assert.ok(Date.now() - started < 5000, 'exit-1 attempts must not wait 10s each');
+        assert.equal(readFileSync(resolve(failRoot, 'count.txt'), 'utf8').trim().split('\n').length, 3);
+      } finally {
+        rmSync(failRoot, { recursive: true, force: true });
+      }
+      // CLI error result on exit 0, no artifact: also decided.
+      const errRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-waiterr-'));
+      try {
+        const registry = agentRegistry19(errRoot, [
+          '#!/bin/sh',
+          'echo \'{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":3}\'',
+        ].join('\n'));
+        process.env.PATH = `${resolve(errRoot, 'bin')}:${originalPath}`;
+        const started = Date.now();
+        await assert.rejects(() => make19(errRoot, registry, phase19()).run(), /atom_failed/);
+        assert.ok(Date.now() - started < 5000, 'cli-error attempt must not wait 10s');
+      } finally {
+        rmSync(errRoot, { recursive: true, force: true });
+      }
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  test('timeout kill reaches the whole agent process group', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-group-'));
+    try {
+      const registry = agentRegistry19(projectRoot, [
+        '#!/bin/sh',
+        '(sleep 1; echo x > "$PWD/grandchild.txt") &',
+        'exec sleep 5',
+      ].join('\n'), { timeout_ms: 300, kill_after_ms: 200 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      const started = Date.now();
+      await assert.rejects(() => make19(projectRoot, registry, phase19()).run(), /atom_failed/);
+      assert.ok(Date.now() - started < 5000, 'run must not wait on the grandchild pipe');
+      await new Promise((r) => setTimeout(r, 1300));
+      assert.equal(existsSync(resolve(projectRoot, 'grandchild.txt')), false);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('runaway CLI output is capped, killed and not retried', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-flood-'));
+    try {
+      const registry = agentRegistry19(projectRoot, [
+        '#!/bin/sh',
+        'echo x >> "$PWD/count.txt"',
+        'mkdir -p "$PWD/specs/changes/chg-m22s19"',
+        'echo \'{"ok":true}\' > "$PWD/specs/changes/chg-m22s19/artifact.json"',
+        'head -c 200000 /dev/zero | tr "\\0" "x"',
+        'echo',
+        'echo \'{"type":"result","num_turns":3}\'',
+      ].join('\n'), { max_output_bytes: 4096, retries: 2 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      await assert.rejects(() => make19(projectRoot, registry, phase19()).run(), /atom_failed/);
+      assert.equal(readFileSync(resolve(projectRoot, 'count.txt'), 'utf8').trim().split('\n').length, 1);
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.output_limit_exceeded, true);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('non-finite CLI usage reads huge and trips the reported-turns cap', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s19-usage-'));
+    try {
+      const registry = agentRegistry19(projectRoot, [
+        '#!/bin/sh',
+        'mkdir -p "$PWD/specs/changes/chg-m22s19"',
+        'echo \'{"ok":true}\' > "$PWD/specs/changes/chg-m22s19/artifact.json"',
+        'echo \'{"type":"result","num_turns":1e400,"usage":{"input_tokens":1e400}}\'',
+      ].join('\n'));
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      await assert.rejects(
+        () => make19(projectRoot, registry, phase19()).run(), /phase_budget_exceeded/);
+    } finally {
+      process.env.PATH = originalPath;
       rmSync(projectRoot, { recursive: true, force: true });
     }
   });
