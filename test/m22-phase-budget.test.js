@@ -3698,3 +3698,122 @@ describe('M22 slice 20 audit fixes (#293)', () => {
     assert.equal(a.execution_policy_v3_digest, b.execution_policy_v3_digest);
   });
 });
+
+// M22 slice 21 (#295): python verify execution bounds. Slices 19-20
+// bounded the JS surfaces; the Python verify atoms (tdd_lib
+// run_shell/replay, i6a, j1, i6d pytest) still ran subprocess.run
+// with capture_output only: timeout killed just the shell (a
+// backgrounded grandchild survived the verdict), retained output
+// was unbounded, stdin was inherited, j1 crashed on timeout leaving
+// a stale all_passed verify_proof, and i6d had no timeout at all.
+describe('M22 slice 21 audit fixes (#295)', () => {
+  const ATOMS = resolve(REPO_ROOT, 'xflow', 'atoms');
+  const py = (code, options = {}) => spawnSync('python3', ['-c', code], {
+    encoding: 'utf8', timeout: 60000, ...options,
+  });
+
+  test('run_bounded kills the process group, ignores stdin, caps output', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s21-'));
+    try {
+      const marker = join(projectRoot, 'grandchild.txt');
+      const out = py(`
+import sys, time, subprocess, json
+sys.path.insert(0, ${JSON.stringify(ATOMS)})
+import tdd_lib
+from pathlib import Path
+root = Path(${JSON.stringify(projectRoot)})
+try:
+    tdd_lib.run_shell("(sleep 1; echo x > grandchild.txt) & sleep 30", root, timeout=1)
+    print(json.dumps({"timeout": False}))
+except subprocess.TimeoutExpired:
+    print(json.dumps({"timeout": True}))
+time.sleep(1.6)
+import os
+print(json.dumps({"marker": os.path.exists(root / "grandchild.txt")}))
+r = tdd_lib.run_bounded("cat", cwd=root, timeout=5, shell=True)
+print(json.dumps({"cat_stdout": r.stdout, "cat_rc": r.returncode}))
+f = tdd_lib.run_bounded("head -c 200000 /dev/zero | tr '\\\\0' x", cwd=root, timeout=30, shell=True, max_output_bytes=4096)
+print(json.dumps({"flood_rc": f.returncode, "flood_len": len(f.stdout), "flood_limit": f.output_limit_exceeded}))
+n = tdd_lib.run_bounded("sleep 30", cwd=root, timeout=1, shell=True, raise_on_timeout=False)
+print(json.dumps({"no_raise_rc": n.returncode, "no_raise_timed_out": n.timed_out}))
+`, { input: 'driver-stdin-must-not-leak\n' });
+      assert.equal(out.status, 0, out.stderr);
+      const lines = out.stdout.trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(lines[0].timeout, true);
+      assert.equal(lines[1].marker, false, 'grandchild must die with the group');
+      assert.equal(lines[2].cat_stdout, '', 'stdin must be DEVNULL, not the driver stdin');
+      assert.equal(lines[2].cat_rc, 0);
+      assert.equal(lines[3].flood_rc, -1);
+      assert.ok(lines[3].flood_len <= 4096, 'retained output must be capped');
+      assert.equal(lines[3].flood_limit, true);
+      assert.equal(lines[4].no_raise_rc, -1);
+      assert.equal(lines[4].no_raise_timed_out, true);
+      assert.equal(existsSync(marker), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('j1 timeout is a failed result and overwrites the stale proof', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s21-j1-'));
+    try {
+      const changeRoot = seedChange(projectRoot, 'c1');
+      writeFileSync(join(changeRoot, 'verify_proof.json'),
+        JSON.stringify({ all_passed: true, results: [{ command: 'old', passed: true }] }), 'utf8');
+      const out = py(`
+import sys, subprocess, importlib.util
+sys.path.insert(0, ${JSON.stringify(ATOMS)})
+import tdd_lib
+def boom(*a, **k):
+    raise subprocess.TimeoutExpired("sleep 121", 120, output="partial", stderr="")
+tdd_lib.run_bounded = boom
+spec = importlib.util.spec_from_file_location("j1", ${JSON.stringify(join(ATOMS, 'j1_tests_run.py'))})
+j1 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(j1)
+sys.argv = ["j1", "--project-root", ${JSON.stringify(projectRoot)}, "--change-id", "c1", "--commands", "sleep 121"]
+try:
+    j1.main()
+except SystemExit as exc:
+    print("exit", exc.code)
+`);
+      assert.equal(out.status, 0, out.stderr);
+      assert.match(out.stdout, /exit 1/);
+      const proof = JSON.parse(readFileSync(join(changeRoot, 'verify_proof.json'), 'utf8'));
+      assert.equal(proof.all_passed, false, 'stale all_passed proof must be overwritten');
+      assert.equal(proof.results[0].timed_out, true);
+      assert.equal(proof.results[0].passed, false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('j1 output flood fails loud and i6a records output_limit_exceeded', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s21-flood-'));
+    try {
+      const changeRoot = seedChange(projectRoot, 'c1');
+      writeFileSync(join(changeRoot, 'verify_proof.json'),
+        JSON.stringify({ all_passed: true, results: [] }), 'utf8');
+      const flood = "head -c 70000000 /dev/zero | tr '\\0' x";
+      const j1 = spawnSync('python3', [join(ATOMS, 'j1_tests_run.py'),
+        '--project-root', projectRoot, '--change-id', 'c1', '--commands', flood],
+        { encoding: 'utf8', timeout: 60000 });
+      assert.equal(j1.status, 1, j1.stderr);
+      const proof = JSON.parse(readFileSync(join(changeRoot, 'verify_proof.json'), 'utf8'));
+      assert.equal(proof.all_passed, false);
+      assert.equal(proof.results[0].output_limit_exceeded, true);
+
+      const i6a = spawnSync('python3', [join(ATOMS, 'i6a_tdd_run.py'),
+        '--project-root', projectRoot, '--change-id', 'c1',
+        '--test-command', flood, '--phase', 'green', '--attempt', '0'],
+        { encoding: 'utf8', timeout: 60000 });
+      assert.equal(i6a.status, 1, i6a.stderr);
+      const tddProof = JSON.parse(readFileSync(
+        join(changeRoot, 'tdd', 'green-0.json'), 'utf8'));
+      assert.equal(tddProof.output_limit_exceeded, true);
+      assert.equal(tddProof.failure_kind, 'output_limit_exceeded');
+      assert.equal(tddProof.passed, false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});

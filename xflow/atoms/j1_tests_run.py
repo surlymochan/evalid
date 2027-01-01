@@ -297,15 +297,32 @@ def main():
                 'deduplicated_from': 'i6a_green_proof',
             })
             continue
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=args.project_root, timeout=120, env=command_env)
-        passed = r.returncode == 0
-        all_passed = all_passed and passed
-        results.append({
-            'command': cmd,
-            'exit_code': r.returncode,
-            'passed': passed,
-            'stdout_tail': r.stdout[-1000:] if r.stdout else '',
-        })
+        # M22 slice 21 (#295): bounded runner. A timeout used to
+        # crash the atom with a traceback and leave the previous
+        # verify_proof.json in place — a stale all_passed proof
+        # surviving a timed-out verify. Now it is a failed result
+        # and the fresh proof below overwrites the stale one.
+        import tdd_lib
+        try:
+            r = tdd_lib.run_bounded(cmd, shell=True, cwd=args.project_root, timeout=120, env=command_env)
+            entry = {
+                'command': cmd,
+                'exit_code': r.returncode,
+                'passed': r.returncode == 0,
+                'stdout_tail': r.stdout[-1000:] if r.stdout else '',
+            }
+            if getattr(r, 'output_limit_exceeded', False):
+                entry['output_limit_exceeded'] = True
+        except subprocess.TimeoutExpired as exc:
+            entry = {
+                'command': cmd,
+                'exit_code': -1,
+                'passed': False,
+                'timed_out': True,
+                'stdout_tail': (exc.output or '')[-1000:],
+            }
+        all_passed = all_passed and entry['passed']
+        results.append(entry)
 
     proof = {
         'all_passed': all_passed,
