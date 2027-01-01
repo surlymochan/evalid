@@ -12,7 +12,12 @@ import {
   budgetOverrideUnknownPhases,
   phaseBudgetAction,
   sameChangeId,
+  resolveAtomTimeoutMs,
+  resolveAtomMaxOutputBytes,
 } from '../src/core/workflow-executor.js';
+import { pluginRun } from '../src/core/atoms/plugin/run.js';
+import { workflowGuard } from '../src/core/atoms/workflow/guard.js';
+import { runCommandAsync } from '../src/core/live-claims.js';
 import { buildWorkflowManifest } from '../src/core/workflow-integrity.js';
 import { ackPendingGate, listPendingGates } from '../src/core/pending-gates.js';
 import { appendExecutionLogSync, readExecutionLog } from '../src/core/execution-log.js';
@@ -3425,5 +3430,271 @@ describe('M22 slice 19 audit fixes (#291)', () => {
       process.env.PATH = originalPath;
       rmSync(projectRoot, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe('M22 slice 20 audit fixes (#293)', () => {
+  const phase20 = (atomId, over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms: [{ id: atomId }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make20(projectRoot, registry, phase) {
+    seedChange(projectRoot, 'chg-m22s20');
+    return new WorkflowExecutor({
+      workflow: WORKFLOW, phases: [phase], registry,
+      projectRoot, changeId: 'chg-m22s20',
+      input: { remote_available: true }, exitOnFailure: false,
+    });
+  }
+  const wait20 = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  test('atom bound config is clamped and not coerced', () => {
+    assert.equal(resolveAtomTimeoutMs({ timeout_ms: 9999999999 }), 2147483647);
+    assert.equal(resolveAtomTimeoutMs({ timeout_ms: '600000' }), 600000);
+    // Malformed forms fall back to the default bound, never to
+    // "no bound" and never Number()-coerced (true -> 1ms).
+    for (const bad of [true, [5000], 'abc', Number.NaN, 0, -5, null, undefined]) {
+      assert.equal(resolveAtomTimeoutMs({ timeout_ms: bad }), 1800000, String(bad));
+    }
+    assert.equal(resolveAtomTimeoutMs({}), 1800000);
+    assert.equal(resolveAtomMaxOutputBytes({ max_output_bytes: 4096 }), 4096);
+    assert.equal(resolveAtomMaxOutputBytes({ max_output_bytes: true }), 64 * 1024 * 1024);
+    assert.equal(resolveAtomMaxOutputBytes({}), 64 * 1024 * 1024);
+  });
+
+  test('python atom timeout fails loud; stdin is not inherited', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-py-'));
+    try {
+      const slow = resolve(projectRoot, 'slow.py');
+      writeFileSync(slow, [
+        'import time, json, sys',
+        'print(json.dumps({"ok": True, "turns": 3}), flush=True)',
+        'time.sleep(5)',
+      ].join('\n'), 'utf8');
+      const registry = { atoms: { 'P.one': {
+        track: 'lite', type: 'python', script: slow, timeout_ms: 300, kill_after_ms: 200,
+      } } };
+      const started = Date.now();
+      await assert.rejects(
+        () => make20(projectRoot, registry, phase20('P.one')).run(), /atom_failed/);
+      assert.ok(Date.now() - started < 4000, 'timeout must bound the atom');
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.timed_out, true);
+      assert.equal(atomRun.ok, false);
+
+      // An atom reading stdin gets EOF at once instead of blocking
+      // on the driver's stdin.
+      const reader = resolve(projectRoot, 'reader.py');
+      writeFileSync(reader, [
+        'import sys, json',
+        'data = sys.stdin.read()',
+        'print(json.dumps({"ok": True, "stdin_len": len(data)}))',
+      ].join('\n'), 'utf8');
+      const registry2 = { atoms: { 'P.stdin': {
+        track: 'lite', type: 'python', script: reader, timeout_ms: 5000,
+      } } };
+      const started2 = Date.now();
+      const out = await make20(projectRoot, registry2, phase20('P.stdin'))
+        .runAtom({ id: 'P.stdin' }, phase20('P.stdin'));
+      assert.equal(out.ok, true);
+      assert.equal(out.stdin_len, 0);
+      assert.ok(Date.now() - started2 < 3000, 'stdin read must not block');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('shell atom timeout kill reaches the group; background pipe does not hold the run', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-sh-'));
+    try {
+      const marker = resolve(projectRoot, 'grandchild.txt');
+      const slow = resolve(projectRoot, 'slow.sh');
+      writeFileSync(slow, `(sleep 1; echo x > ${marker}) &\nexec sleep 5\n`, 'utf8');
+      const registry = { atoms: { 'S.one': {
+        track: 'lite', type: 'shell', script: slow, timeout_ms: 300, kill_after_ms: 200,
+      } } };
+      const started = Date.now();
+      const out = await make20(projectRoot, registry, phase20('S.one'))
+        .runAtom({ id: 'S.one' }, phase20('S.one'));
+      assert.equal(out.ok, false);
+      assert.equal(out.timed_out, true);
+      assert.ok(Date.now() - started < 4000, 'timeout must bound the atom');
+      await wait20(1300);
+      assert.equal(existsSync(marker), false, 'grandchild must be killed with the group');
+
+      // Child exits ok but backgrounds a grandchild holding the
+      // stdout pipe: the run settles after the drain grace and the
+      // group is killed instead of waiting out the grandchild.
+      const bg = resolve(projectRoot, 'bg.sh');
+      writeFileSync(bg, `(sleep 1; echo x > ${marker}) &\necho '{"ok":true}'\n`, 'utf8');
+      const registry2 = { atoms: { 'S.bg': {
+        track: 'lite', type: 'shell', script: bg, timeout_ms: 10000,
+      } } };
+      const started2 = Date.now();
+      const out2 = await make20(projectRoot, registry2, phase20('S.bg'))
+        .runAtom({ id: 'S.bg' }, phase20('S.bg'));
+      assert.equal(out2.ok, true);
+      assert.ok(Date.now() - started2 < 3000, 'background pipe must not hold the run');
+      await wait20(1300);
+      assert.equal(existsSync(marker), false, 'backgrounded grandchild must not survive');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('python atom output flood is capped and fails loud', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-flood-'));
+    try {
+      const flood = resolve(projectRoot, 'flood.py');
+      writeFileSync(flood, [
+        'import sys, json',
+        'print(json.dumps({"ok": True}), flush=True)',
+        "sys.stdout.write('x' * 200000)",
+        'sys.stdout.flush()',
+      ].join('\n'), 'utf8');
+      const registry = { atoms: { 'P.flood': {
+        track: 'lite', type: 'python', script: flood,
+        timeout_ms: 10000, max_output_bytes: 4096, kill_after_ms: 200,
+      } } };
+      const out = await make20(projectRoot, registry, phase20('P.flood'))
+        .runAtom({ id: 'P.flood' }, phase20('P.flood'));
+      assert.equal(out.ok, false);
+      assert.equal(out.output_limit_exceeded, true);
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.output_limit_exceeded, true);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('js atom handler timeout fails loud; late rejection is consumed', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-js-'));
+    try {
+      const slow = resolve(projectRoot, 'slow.mjs');
+      writeFileSync(slow,
+        'export default async () => { await new Promise((r) => setTimeout(r, 5000)); return { ok: true }; };\n',
+        'utf8');
+      const registry = { atoms: { 'J.one': {
+        track: 'lite', type: 'js', module: slow, timeout_ms: 300,
+      } } };
+      const started = Date.now();
+      await assert.rejects(
+        () => make20(projectRoot, registry, phase20('J.one')).run(), /atom_failed/);
+      assert.ok(Date.now() - started < 4000, 'handler timeout must bound the atom');
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.timed_out, true);
+
+      const late = resolve(projectRoot, 'late.mjs');
+      writeFileSync(late,
+        'export default async () => { await new Promise((r) => setTimeout(r, 600)); throw new Error("late boom"); };\n',
+        'utf8');
+      const registry2 = { atoms: { 'J.late': {
+        track: 'lite', type: 'js', module: late, timeout_ms: 200,
+      } } };
+      const out = await make20(projectRoot, registry2, phase20('J.late'))
+        .runAtom({ id: 'J.late' }, phase20('J.late'));
+      assert.equal(out.ok, false);
+      assert.equal(out.timed_out, true);
+      // The late rejection must not surface as an unhandled
+      // rejection after the atom already failed.
+      await wait20(900);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('plugin timeout is not coerced; timeout and output cap fail loud', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-plugin-'));
+    try {
+      mkdirSync(resolve(projectRoot, 'specs', 'changes', 'chg-p20'), { recursive: true });
+      writeFileSync(resolve(projectRoot, 'slow.sh'), 'sleep 0.6\necho done\n', 'utf8');
+      writeFileSync(resolve(projectRoot, 'flood.sh'),
+        'head -c 200000 /dev/zero | tr "\\0" "x"\necho\n', 'utf8');
+      const ctx = { projectRoot, changeId: 'chg-p20' };
+      // true used to coerce to a 1ms kill; 'abc' threw raw.
+      for (const bad of [true, 'abc', -5]) {
+        const out = await pluginRun(
+          { change_id: 'chg-p20', type: 'script', ref: 'slow.sh', dry_run: false, timeout_ms: bad },
+          ctx);
+        assert.equal(out.ok, true, `timeout_ms=${String(bad)} must fall back, not kill/throw`);
+      }
+      const timed = await pluginRun(
+        { change_id: 'chg-p20', type: 'script', ref: 'slow.sh', dry_run: false, timeout_ms: 200 },
+        ctx);
+      assert.equal(timed.ok, false);
+      assert.equal(timed.result.timed_out, true);
+      const flood = await pluginRun(
+        { change_id: 'chg-p20', type: 'script', ref: 'flood.sh', dry_run: false, max_output_bytes: 4096 },
+        ctx);
+      assert.equal(flood.ok, false);
+      assert.equal(flood.result.output_limit_exceeded, true);
+      assert.ok(flood.result.stdout.length <= 4096);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('guard command timeout fails loud instead of hanging', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-guard-'));
+    try {
+      const artifact = resolve(projectRoot, 'execute.json');
+      const started = Date.now();
+      const out = await workflowGuard(
+        { phase: 'execute', artifact_path: artifact, command: 'sleep 5', timeout_ms: 300 },
+        { projectRoot, changeId: 'chg-g20', phase: { id: 'execute' },
+          workflow: { name: 'm22-budget-test', phases: [{ id: 'execute' }] } });
+      assert.equal(out.ok, false);
+      assert.equal(out.timed_out, true);
+      assert.ok(Date.now() - started < 4000, 'guard timeout must bound the command');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('live replay timeout does not wrap; output cap and group kill hold', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s20-live-'));
+    try {
+      // Huge / NaN timeouts used to wrap to ~1ms instant timeouts.
+      for (const bad of [9999999999, Number.NaN, true]) {
+        const out = await runCommandAsync(['sh', '-c', 'sleep 0.3; echo done'], projectRoot, bad);
+        assert.equal(out.timedOut, false, `timeout=${String(bad)} must not wrap`);
+        assert.equal(out.exit, 0);
+      }
+      const flood = await runCommandAsync(
+        ['sh', '-c', 'head -c 200000 /dev/zero | tr "\\0" "x"; echo'],
+        projectRoot, 10000, { maxOutputBytes: 4096 });
+      assert.equal(flood.outputLimitExceeded, true);
+      assert.match(flood.spawnError, /output exceeded/);
+      assert.ok(flood.output.length <= 8192, 'retained replay output must be capped');
+
+      const marker = resolve(projectRoot, 'grandchild.txt');
+      const started = Date.now();
+      const timed = await runCommandAsync(
+        ['sh', '-c', `(sleep 1; echo x > ${marker}) & exec sleep 5`], projectRoot, 300);
+      assert.equal(timed.timedOut, true);
+      assert.ok(Date.now() - started < 4000);
+      await wait20(1300);
+      assert.equal(existsSync(marker), false, 'replay grandchild must be killed with the group');
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('integrity v4 covers atom execution bounds', () => {
+    const mk = (timeoutMs) => buildWorkflowManifest({
+      workflow: WORKFLOW,
+      registry: { atoms: { 'P.one': { type: 'python', script: 'p.py', timeout_ms: timeoutMs } } },
+      phases: [phase20('P.one')],
+    });
+    const a = mk(1000);
+    const b = mk(999999999);
+    assert.ok(a.execution_policy_v4_digest);
+    assert.notEqual(a.execution_policy_v4_digest, b.execution_policy_v4_digest);
+    assert.equal(mk(1000).execution_policy_v4_digest, a.execution_policy_v4_digest);
+    // Earlier digests are untouched by the new coverage.
+    assert.equal(a.execution_policy_v3_digest, b.execution_policy_v3_digest);
   });
 });

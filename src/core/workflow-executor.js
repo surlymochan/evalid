@@ -162,6 +162,12 @@
  * still change, timeout/early-exit/output-limit kills reach the
  * whole process group, retained CLI output is capped (kill +
  * fail loud, no retry), and non-finite CLI usage reads huge.
+ * M22 slice 20 (#293): deterministic atom execution bounds — the
+ * slice-19 bounds reach python/shell atoms (bounded async spawn:
+ * def.timeout_ms / def.max_output_bytes, process-group kill, stdin
+ * ignored, output cap; spawnSync no longer blocks the event loop
+ * or holds the run lock unbounded) and js atoms (handler timeout
+ * race); integrity v4 covers the atom bound config.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -175,6 +181,29 @@ import { createConcurrencyPolicy } from './concurrency-policy.js';
 import { buildWorkflowManifest } from './workflow-integrity.js';
 import { isValidIdSegment, foldIdSegment } from './id-segment.js';
 import { assertNotSymlink, assertStateDirNotSymlink, assertStatePathNotSymlink, isSymlinkPath } from './run-lock.js';
+import {
+  runBoundedProcess,
+  resolveBoundedTimeoutMs,
+  resolveBoundedMaxOutputBytes,
+  DEFAULT_PROCESS_TIMEOUT_MS,
+  DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_KILL_AFTER_MS,
+} from './bounded-process.js';
+
+// M22 slice 20 (#293): deterministic atom bounds from the registry
+// def. Malformed config falls back to the default bound — it must
+// never read as "no bound" (see bounded-process.js).
+export function resolveAtomTimeoutMs(def) {
+  return resolveBoundedTimeoutMs(def?.timeout_ms, DEFAULT_PROCESS_TIMEOUT_MS);
+}
+
+export function resolveAtomMaxOutputBytes(def) {
+  return resolveBoundedMaxOutputBytes(def?.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES);
+}
+
+function resolveAtomKillAfterMs(def) {
+  return resolveBoundedTimeoutMs(def?.kill_after_ms, DEFAULT_KILL_AFTER_MS);
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -1617,12 +1646,17 @@ export class WorkflowExecutor {
       console.log(`     → python3 ${def.script} ${args.slice(0, 4).join(' ')}${args.length > 4 ? ' ...' : ''}`);
       // M22 slice 13 (#279): stderr is piped (and passed through
       // below) so a JSON report logged only to stderr still feeds
-      // the turns/token merge; maxBuffer raised so a chatty atom
-      // is not failed by the pipe that replaced inherit.
-      const result = spawnSync('python3', [scriptPath, ...args], {
-        stdio: ['inherit', 'pipe', 'pipe'],
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
+      // the turns/token merge.
+      // M22 slice 20 (#293): bounded async spawn — spawnSync had no
+      // timeout and inherited stdin, so a hung or stdin-reading
+      // atom held the run lock forever with no cost row, and the
+      // blocked event loop stalled parallel batches and aborts.
+      // def.timeout_ms / def.max_output_bytes bound it (defaults
+      // 30min / 64MiB per stream); kills reach the process group.
+      const result = await runBoundedProcess('python3', [scriptPath, ...args], {
+        timeoutMs: resolveAtomTimeoutMs(def),
+        maxOutputBytes: resolveAtomMaxOutputBytes(def),
+        killAfterMs: resolveAtomKillAfterMs(def),
       });
       const stdout = result.stdout || '';
       const stderr = result.stderr || '';
@@ -1812,7 +1846,18 @@ export class WorkflowExecutor {
       // failure (parsed spread after ok), waving a failed atom or
       // gate through and dodging the retry entries the budget
       // counts. {"ok":false} on a zero exit still fails the atom.
-      const output = { ...parsed, ok: result.status === 0 && atomResultOk(parsed) };
+      // M22 slice 20 (#293): a timed-out / output-capped / spawn-
+      // failed atom fails even if its partial report claims ok —
+      // the bound, not the report, decides. Reported turns above
+      // still merge into accounting.
+      const output = {
+        ...parsed,
+        ok: result.status === 0 && !result.timedOut && !result.outputLimitExceeded
+          && !result.error && atomResultOk(parsed),
+        ...(result.timedOut ? { timed_out: true, error: `python atom timed out after ${resolveAtomTimeoutMs(def)}ms` } : {}),
+        ...(result.outputLimitExceeded ? { output_limit_exceeded: true, error: `python atom output exceeded ${resolveAtomMaxOutputBytes(def)} bytes` } : {}),
+        ...(result.error ? { error: String(result.error.message || result.error) } : {}),
+      };
       if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
         output.stdout_tail = stdout.trim().slice(-2000);
       }
@@ -1821,6 +1866,10 @@ export class WorkflowExecutor {
         ...logBase,
         ok: output.ok !== false,
         exit_code: result.status ?? 1,
+        signal: result.signal || null,
+        timed_out: result.timedOut === true,
+        output_limit_exceeded: result.outputLimitExceeded === true,
+        error: output.error || null,
         duration_ms: Date.now() - startedAt,
       });
       return output;
@@ -1834,10 +1883,13 @@ export class WorkflowExecutor {
       // under cap, the slice-15 agent_invoke hole in shell form.
       // Pipe both streams (passed through below), parse JSON
       // candidates like the python branch, exit code authoritative.
-      const result = spawnSync('bash', [scriptPath, ...args], {
-        stdio: ['inherit', 'pipe', 'pipe'],
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
+      // M22 slice 20 (#293): bounded async spawn like the python
+      // branch — no timeout / inherited stdin held the run lock
+      // unbounded and blocked the event loop.
+      const result = await runBoundedProcess('bash', [scriptPath, ...args], {
+        timeoutMs: resolveAtomTimeoutMs(def),
+        maxOutputBytes: resolveAtomMaxOutputBytes(def),
+        killAfterMs: resolveAtomKillAfterMs(def),
       });
       const stdout = result.stdout || '';
       const stderr = result.stderr || '';
@@ -1928,7 +1980,13 @@ export class WorkflowExecutor {
         ...(mergedUsage.cache_read ? { cache_read_input_tokens: mergedUsage.cache_read } : {}),
         ...(mergedUsage.cache_write ? { cache_creation_input_tokens: mergedUsage.cache_write } : {}),
         ...(mergedUsage.total ? { total_tokens: mergedUsage.total } : {}),
-        ok: result.status === 0 && !result.error && atomResultOk(parsed),
+        // M22 slice 20 (#293): bound outcomes fail the atom even
+        // when the partial report claims ok (see python branch).
+        ok: result.status === 0 && !result.timedOut && !result.outputLimitExceeded
+          && !result.error && atomResultOk(parsed),
+        ...(result.timedOut ? { timed_out: true, error: `shell atom timed out after ${resolveAtomTimeoutMs(def)}ms` } : {}),
+        ...(result.outputLimitExceeded ? { output_limit_exceeded: true, error: `shell atom output exceeded ${resolveAtomMaxOutputBytes(def)} bytes` } : {}),
+        ...(result.error ? { error: String(result.error.message || result.error) } : {}),
       };
       if (result.status !== 0 && stdout.trim() && !output.stdout_tail) {
         output.stdout_tail = stdout.trim().slice(-2000);
@@ -1938,6 +1996,10 @@ export class WorkflowExecutor {
         ...logBase,
         ok: output.ok !== false,
         exit_code: result.status ?? 1,
+        signal: result.signal || null,
+        timed_out: result.timedOut === true,
+        output_limit_exceeded: result.outputLimitExceeded === true,
+        error: output.error || null,
         duration_ms: Date.now() - startedAt,
       });
       return output;
@@ -1957,20 +2019,44 @@ export class WorkflowExecutor {
         // M22 slice 12 (#277): import-time throws (and a missing
         // export) convert like handler throws — they escaped run()
         // raw, bypassing gate on_fail and the phase-cost row.
-        const mod = await import(pathToFileURL(modulePath).href);
-        const handler = mod[def.export || 'default'];
-        if (typeof handler !== 'function') {
-          throw new Error(`Export "${def.export || 'default'}" not found in ${def.module}`);
+        // M22 slice 20 (#293): the handler was awaited unbounded —
+        // a never-resolving handler hung the run with no atom_failed
+        // and no cost row. Race it against def.timeout_ms (default
+        // 30min); on timeout the atom fails loud and the run moves
+        // on. The handler itself cannot be killed in-process (its
+        // late result/rejection is consumed by the race), so the
+        // bound is on run progression and accounting.
+        const timeoutMs = resolveAtomTimeoutMs(def);
+        let timeoutHandle = null;
+        const timedOut = Symbol('js-atom-timeout');
+        try {
+          output = await Promise.race([
+            (async () => {
+              const mod = await import(pathToFileURL(modulePath).href);
+              const handler = mod[def.export || 'default'];
+              if (typeof handler !== 'function') {
+                throw new Error(`Export "${def.export || 'default'}" not found in ${def.module}`);
+              }
+              return handler(handlerInput, {
+                workflow: this.workflow,
+                phase,
+                registry: this.registry,
+                projectRoot: this.projectRoot,
+                changeId: this.changeId,
+                input: this.input,
+                runtime: this.runtime,
+              });
+            })(),
+            new Promise((resolvePromise) => {
+              timeoutHandle = setTimeout(() => resolvePromise(timedOut), timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
         }
-        output = await handler(handlerInput, {
-          workflow: this.workflow,
-          phase,
-          registry: this.registry,
-          projectRoot: this.projectRoot,
-          changeId: this.changeId,
-          input: this.input,
-          runtime: this.runtime,
-        });
+        if (output === timedOut) {
+          output = { ok: false, timed_out: true, error: `js atom timed out after ${timeoutMs}ms` };
+        }
       } catch (error) {
         output = this.thrownAtomOutput(error);
       }
@@ -1999,6 +2085,8 @@ export class WorkflowExecutor {
         adapter: finalOutput.adapter || null,
         adapter_reason: finalOutput.adapter_reason || null,
         artifact_type: finalOutput.artifact?.type || null,
+        timed_out: finalOutput.timed_out === true,
+        error: typeof finalOutput.error === 'string' ? finalOutput.error : null,
         duration_ms: Date.now() - startedAt,
       });
       return finalOutput;
@@ -2357,7 +2445,8 @@ export class WorkflowExecutor {
         if (sameChange && !(parsed?.rerun && typeof parsed.rerun === 'object' && parsed.rerun.phase_id)
           && (!stamp?.digest || !stamp?.execution_policy_digest
             || !stamp?.execution_policy_v2_digest
-            || !stamp?.execution_policy_v3_digest)) {
+            || !stamp?.execution_policy_v3_digest
+            || !stamp?.execution_policy_v4_digest)) {
           const status = this.readChangeStatus();
           // M22 slice 8 (#269): a mirror without change_id is still
           // this change's mirror — it lives under
@@ -2500,6 +2589,17 @@ export class WorkflowExecutor {
         + 'config changed mid-change; restore the workflow, or prepare an explicit rerun / '
         + 'delete both state files to start fresh');
     }
+    // M22 slice 20 (#293): v4 policy (deterministic atom timeout /
+    // output-cap / kill-grace bounds). Absent is a pre-v4 stamp:
+    // accepted once, stamped on the next save.
+    if (stored?.execution_policy_v4_digest
+      && stored.execution_policy_v4_digest !== this.workflowManifest.execution_policy_v4_digest) {
+      this.fail(null, 'workflow_integrity_mismatch',
+        `${source} execution-policy v4 digest ${stored.execution_policy_v4_digest} != current `
+        + `${this.workflowManifest.execution_policy_v4_digest} — atom execution bounds `
+        + 'changed mid-change; restore the workflow, or prepare an explicit rerun / '
+        + 'delete both state files to start fresh');
+    }
   }
 
   // This change's phase_attempts as mirrored into status.json by
@@ -2578,6 +2678,7 @@ export class WorkflowExecutor {
       execution_policy: undefined,
       execution_policy_v2: undefined,
       execution_policy_v3: undefined,
+      execution_policy_v4: undefined,
     };
     this.writeJsonAtomic(this.stateFile, payload);
     if (this.changeStatusFile) {
