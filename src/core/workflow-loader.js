@@ -19,6 +19,7 @@ import { fileURLToPath } from 'url';
 import * as yaml from 'js-yaml';
 import Ajv from 'ajv';
 import { isValidIdSegment, foldIdSegment } from './id-segment.js';
+import { spineSkipViolations } from './workflow-integrity.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
@@ -123,6 +124,13 @@ export function load(workflowPath, { skipRuntimeChecks = false } = {}) {
     if (phase.gate?.type === 'artifact-verify'
       && !(phase.artifacts || []).some((artifact) => !artifact.optional)) {
       errors.push(`Phase "${phase.id}" gate: artifact-verify gate has no required artifacts — it would pass vacuously`);
+    }
+    // M22 slice 24 (#301): skip markers must not remove the
+    // verification spine — lite_skip / skip_when_local_only on an
+    // I6/J1/J6 atom, or a lite_skip phase containing one, made
+    // lite/local-only runs complete with the spine never executed.
+    for (const violation of spineSkipViolations(phase)) {
+      errors.push(`Phase "${phase.id}": ${violation}`);
     }
   }
 

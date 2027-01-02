@@ -42,7 +42,7 @@
           "required": { "type": "boolean" },
           "lite_skip": {
             "type": "boolean",
-            "description": "M4 lite fast track: skip this whole phase when the run has input.lite=true (spec ritual only; the verification spine never carries this flag)"
+            "description": "M4 lite fast track: skip this whole phase when the run has input.lite=true (spec ritual only; M22 slice 24 #301: a phase containing a verification-spine atom I6/J1/J6, as atom or gate atom, must not carry this flag — loader and executor reject it)"
           },
           "turn_budget": {
             "type": "integer",
@@ -75,11 +75,11 @@
                 "with": { "type": "object" },
                 "lite_skip": {
                   "type": "boolean",
-                  "description": "M4 lite fast track: skip this atom when the run has input.lite=true (spec ritual atoms only; a deterministic gate on a lite-skipped atom passes with verdict lite_skipped)"
+                  "description": "M4 lite fast track: skip this atom when the run has input.lite=true (spec ritual atoms only; a deterministic gate on a lite-skipped atom passes with verdict lite_skipped; M22 slice 24 #301: verification-spine atoms I6/J1/J6 must not carry this flag)"
                 },
                 "skip_when_local_only": {
                   "type": "boolean",
-                  "description": "M21 slice 1 (evalid #246): remote-ceremony atom. Skip (atom_skipped, reason remote_unavailable) when gh or the git remote is unavailable, or when the phase turn budget is exceeded; the executor synthesizes the local-only status bookkeeping the atom would have recorded."
+                  "description": "M21 slice 1 (evalid #246): remote-ceremony atom. Skip (atom_skipped, reason remote_unavailable) when gh or the git remote is unavailable, or when the phase turn budget is exceeded (M22 slice 24 #301: verification-spine atoms I6/J1/J6 must not carry this flag); the executor synthesizes the local-only status bookkeeping the atom would have recorded."
                 },
                 "parallel_group": { "type": "string" },
                 "parallel_weight": { "type": "integer", "minimum": 1, "maximum": 16 }
