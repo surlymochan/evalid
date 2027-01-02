@@ -2680,7 +2680,7 @@ describe('M22 slice 16 audit fixes (#285)', () => {
     }
   });
 
-  test('parallel batch abort drains siblings instead of crashing', async () => {
+  test('parallel batch abort stops progression instead of crashing', async () => {
     const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s16-par-'));
     try {
       const mockDir = resolve(projectRoot, 'mock-atoms');
@@ -2700,11 +2700,18 @@ describe('M22 slice 16 audit fixes (#285)', () => {
         atoms: [{ id: 'A.one', parallel_group: 'g' }, { id: 'B.two', parallel_group: 'g' }],
       }), {}, { abortSignal: abort.signal });
       setTimeout(() => abort.abort(), 100);
+      const started = Date.now();
       await assert.rejects(() => ex.run(), /canceled/);
-      // The sibling settled before run() returned (lock release), so
-      // no atom is still writing after the run is over.
-      assert.equal(existsSync(resolve(projectRoot, 'sibling-done.txt')), true);
+      // M22 slice 22 (#297): cancel bounds run progression like the
+      // slice-20 js timeout race — run() returns without waiting
+      // out the in-flight js handler (subprocess siblings are
+      // killed outright; a non-cooperative js handler that ignores
+      // context.abortSignal is the documented residual).
+      assert.ok(Date.now() - started < 450, 'cancel must not drain the js handler');
+      assert.equal(existsSync(resolve(projectRoot, 'sibling-done.txt')), false);
       assert.equal(existsSync(resolve(projectRoot, '.as-xflow', 'workflow.lock')), false);
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(existsSync(resolve(projectRoot, 'sibling-done.txt')), true);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }
@@ -3812,6 +3819,248 @@ except SystemExit as exc:
       assert.equal(tddProof.output_limit_exceeded, true);
       assert.equal(tddProof.failure_kind, 'output_limit_exceeded');
       assert.equal(tddProof.passed, false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// M22 slice 22 (#297): cancellation reaches in-flight atoms. The
+// abortSignal was only checked between atoms/batches: a cancel
+// during a python/shell/js/agent atom waited out the atom (up to
+// its 30min bound) and a single-phase workflow completed after
+// cancellation was requested.
+describe('M22 slice 22 audit fixes (#297)', () => {
+  const phase22 = (atoms, over = {}) => ({
+    id: 'execute', label: 'execute', required: true,
+    turn_budget: 10, budget_action: 'fail_loud',
+    atoms, gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make22(projectRoot, registry, phase, abortSignal, workflow = WORKFLOW) {
+    seedChange(projectRoot, 'chg-m22s22');
+    return new WorkflowExecutor({
+      workflow, phases: [phase], registry,
+      projectRoot, changeId: 'chg-m22s22',
+      input: { remote_available: true }, exitOnFailure: false,
+      abortSignal,
+    });
+  }
+  const wait22 = (ms) => new Promise((r) => setTimeout(r, ms));
+  function agentRegistry22(projectRoot, script, agentConfig = {}) {
+    const fakeBin = resolve(projectRoot, 'bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(resolve(fakeBin, 'claude'), script, 'utf8');
+    chmodSync(resolve(fakeBin, 'claude'), 0o755);
+    return { atoms: { 'A.one': {
+      track: 'heavy', type: 'agent_invoke',
+      module: resolve(REPO_ROOT, 'src/core/atoms/agent-invoke.js'),
+      agent_config: { adapter: 'claude_cli', timeout_ms: 10000, kill_after_ms: 200, ...agentConfig },
+      expected_artifact: 'specs/changes/${change_id}/artifact.json',
+      prompt: 'fake claude task',
+    } } };
+  }
+
+  test('cancel kills in-flight python and shell atoms; phase does not complete', async () => {
+    for (const kind of ['python', 'shell']) {
+      const projectRoot = mkdtempSync(join(tmpdir(), `evalid-m22s22-${kind}-`));
+      try {
+        const marker = resolve(projectRoot, 'marker.txt');
+        let registry;
+        if (kind === 'python') {
+          const script = resolve(projectRoot, 'slow.py');
+          writeFileSync(script, [
+            'import json, time',
+            'print(json.dumps({"ok": True, "turns": 7}), flush=True)',
+            'time.sleep(5)',
+            `open(${JSON.stringify(marker)}, 'w').write('done')`,
+            'print(json.dumps({"ok": True, "turns": 1}))',
+          ].join('\n'), 'utf8');
+          registry = { atoms: { 'P.one': {
+            track: 'lite', type: 'python', script, timeout_ms: 10000, kill_after_ms: 200,
+          } } };
+        } else {
+          const script = resolve(projectRoot, 'slow.sh');
+          writeFileSync(script,
+            `echo '{"ok":true,"turns":7}'\nsleep 5\necho done > ${marker}\n`, 'utf8');
+          registry = { atoms: { 'P.one': {
+            track: 'lite', type: 'shell', script, timeout_ms: 10000, kill_after_ms: 200,
+          } } };
+        }
+        const abort = new AbortController();
+        const ex = make22(projectRoot, registry, phase22([{ id: 'P.one' }]), abort.signal);
+        const started = Date.now();
+        setTimeout(() => abort.abort(), 200);
+        await assert.rejects(() => ex.run(), /Workflow execution canceled/);
+        assert.ok(Date.now() - started < 3000, `${kind} cancel must not wait out the atom`);
+        assert.equal(existsSync(marker), false, `${kind} atom must be killed`);
+        const log = readLog(projectRoot);
+        const atomRun = log.find((entry) => entry.kind === 'atom_run');
+        assert.equal(atomRun.canceled, true);
+        assert.equal(atomRun.ok, false);
+        assert.equal(log.some((entry) => entry.kind === 'workflow_completed'), false);
+        assert.equal(log.some((entry) => entry.kind === 'phase_completed'), false);
+        // Partial reported turns still reach accounting.
+        assert.equal(ex.runtime.currentPhaseTokens.turns, 7);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('cancel races a js handler and reaches plugin/guard subprocesses', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s22-js-'));
+    try {
+      const slow = resolve(projectRoot, 'slow.mjs');
+      writeFileSync(slow,
+        'export default async () => { await new Promise((r) => setTimeout(r, 1500)); return { ok: true }; };\n',
+        'utf8');
+      const registry = { atoms: { 'J.one': {
+        track: 'lite', type: 'js', module: slow, timeout_ms: 10000,
+      } } };
+      const abort = new AbortController();
+      const started = Date.now();
+      setTimeout(() => abort.abort(), 150);
+      await assert.rejects(
+        () => make22(projectRoot, registry, phase22([{ id: 'J.one' }]), abort.signal).run(),
+        /Workflow execution canceled/);
+      assert.ok(Date.now() - started < 1200, 'js cancel must bound run progression');
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.canceled, true);
+      await wait22(1500); // let the in-process handler settle
+
+      // plugin.run subprocess: killed via context.abortSignal.
+      mkdirSync(resolve(projectRoot, 'specs', 'changes', 'chg-p22'), { recursive: true });
+      const pluginMarker = resolve(projectRoot, 'plugin-marker.txt');
+      writeFileSync(resolve(projectRoot, 'slow-plugin.sh'),
+        `sleep 5\necho done > ${pluginMarker}\n`, 'utf8');
+      const pluginAbort = new AbortController();
+      setTimeout(() => pluginAbort.abort(), 150);
+      const pluginStarted = Date.now();
+      const pluginOut = await pluginRun(
+        { change_id: 'chg-p22', type: 'script', ref: 'slow-plugin.sh', dry_run: false, timeout_ms: 10000 },
+        { projectRoot, changeId: 'chg-p22', abortSignal: pluginAbort.signal });
+      assert.ok(Date.now() - pluginStarted < 3000, 'plugin cancel must kill the script');
+      assert.equal(pluginOut.ok, false);
+      assert.equal(pluginOut.canceled, true);
+      assert.equal(pluginOut.result.canceled, true);
+      assert.equal(existsSync(pluginMarker), false);
+
+      // Already-aborted signal never spawns the plugin script.
+      const preAbort = new AbortController();
+      preAbort.abort();
+      const preOut = await pluginRun(
+        { change_id: 'chg-p22', type: 'script', ref: 'slow-plugin.sh', dry_run: false, timeout_ms: 10000 },
+        { projectRoot, changeId: 'chg-p22', abortSignal: preAbort.signal });
+      assert.equal(preOut.canceled, true);
+      assert.equal(existsSync(pluginMarker), false);
+
+      // workflow.guard command: killed, no validate/advance.
+      const guardAbort = new AbortController();
+      setTimeout(() => guardAbort.abort(), 150);
+      const guardStarted = Date.now();
+      const guardOut = await workflowGuard(
+        { phase: 'execute', artifact_path: resolve(projectRoot, 'execute.json'), command: 'sleep 5', timeout_ms: 10000 },
+        { projectRoot, changeId: 'chg-g22', phase: { id: 'execute' },
+          workflow: { name: 'm22-budget-test', phases: [{ id: 'execute' }] },
+          abortSignal: guardAbort.signal });
+      assert.ok(Date.now() - guardStarted < 3000, 'guard cancel must kill the command');
+      assert.equal(guardOut.ok, false);
+      assert.equal(guardOut.canceled, true);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('cancel kills the agent process group and never retries', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s22-agent-'));
+    try {
+      const registry = agentRegistry22(projectRoot, [
+        '#!/bin/sh',
+        'echo x >> "$PWD/count.txt"',
+        'echo \'{"type":"result","subtype":"success","num_turns":3,"usage":{"input_tokens":10,"output_tokens":1}}\'',
+        '(sleep 1; echo x > "$PWD/grandchild.txt") &',
+        'exec sleep 5',
+      ].join('\n'), { retries: 2, retry_delay_ms: 100 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      const abort = new AbortController();
+      const ex = make22(projectRoot, registry, phase22([{ id: 'A.one' }]), abort.signal);
+      const started = Date.now();
+      setTimeout(() => abort.abort(), 250);
+      await assert.rejects(() => ex.run(), /Workflow execution canceled/);
+      assert.ok(Date.now() - started < 3000, 'agent cancel must not wait out the CLI');
+      assert.equal(readFileSync(resolve(projectRoot, 'count.txt'), 'utf8').trim().split('\n').length, 1,
+        'cancelled attempt must not be retried');
+      await wait22(1300);
+      assert.equal(existsSync(resolve(projectRoot, 'grandchild.txt')), false,
+        'grandchild must die with the group');
+      const atomRun = readLog(projectRoot).find((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRun.canceled, true);
+      assert.equal(ex.runtime.currentPhaseTokens.turns, 3,
+        'usage reported before the kill still reaches accounting');
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('cancel during agent retry delay stops the next attempt', async () => {
+    const originalPath = process.env.PATH || '';
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s22-retry-'));
+    try {
+      const registry = agentRegistry22(projectRoot, [
+        '#!/bin/sh',
+        'echo x >> "$PWD/count.txt"',
+        'exit 1',
+      ].join('\n'), { retries: 3, retry_delay_ms: 5000 });
+      process.env.PATH = `${resolve(projectRoot, 'bin')}:${originalPath}`;
+      const abort = new AbortController();
+      const started = Date.now();
+      setTimeout(() => abort.abort(), 400);
+      await assert.rejects(
+        () => make22(projectRoot, registry, phase22([{ id: 'A.one' }]), abort.signal).run(),
+        /Workflow execution canceled/);
+      assert.ok(Date.now() - started < 3000, 'retry delay must be a cancellation point');
+      assert.equal(readFileSync(resolve(projectRoot, 'count.txt'), 'utf8').trim().split('\n').length, 1);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('cancel kills running parallel siblings and launches nothing queued', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s22-parallel-'));
+    try {
+      const registry = { atoms: {} };
+      for (const name of ['one', 'two']) {
+        const script = resolve(projectRoot, `${name}.py`);
+        writeFileSync(script, [
+          'import json, time',
+          'time.sleep(5)',
+          `open(${JSON.stringify(resolve(projectRoot, `${name}.txt`))}, 'w').write('done')`,
+          'print(json.dumps({"ok": True}))',
+        ].join('\n'), 'utf8');
+        registry.atoms[`P.${name}`] = {
+          track: 'lite', type: 'python', script, timeout_ms: 10000, kill_after_ms: 200,
+        };
+      }
+      const workflow = { ...WORKFLOW, parallel: { max_agents: 1, policy: 'weighted' } };
+      const abort = new AbortController();
+      const started = Date.now();
+      setTimeout(() => abort.abort(), 250);
+      await assert.rejects(
+        () => make22(projectRoot, registry, phase22([
+          { id: 'P.one', parallel_group: 'g' },
+          { id: 'P.two', parallel_group: 'g' },
+        ]), abort.signal, workflow).run(),
+        /Workflow execution canceled/);
+      assert.ok(Date.now() - started < 3000, 'parallel cancel must kill the running sibling');
+      assert.equal(existsSync(resolve(projectRoot, 'one.txt')), false);
+      assert.equal(existsSync(resolve(projectRoot, 'two.txt')), false);
+      const atomRuns = readLog(projectRoot).filter((entry) => entry.kind === 'atom_run');
+      assert.equal(atomRuns.length, 1, 'queued sibling must never launch after cancel');
+      assert.equal(atomRuns[0].canceled, true);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }

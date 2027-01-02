@@ -13,6 +13,11 @@
 // runner those surfaces share: own POSIX process group so kills
 // reach grandchildren, stdin ignored, per-stream retained-output
 // cap, and timeout resolution that never Number()-coerces.
+// M22 slice 22 (#297): cancellation reaches in-flight processes —
+// an AbortSignal kills the group the same way a timeout does, and
+// an already-aborted signal never spawns at all. Before this the
+// executor only checked the signal between atoms, so cancel could
+// not stop the expensive part of a run.
 
 import { spawn } from 'node:child_process';
 
@@ -48,13 +53,14 @@ function positiveClamped(value) {
 
 /**
  * Run a command with hard bounds. Never rejects; resolves
- * { status, signal, stdout, stderr, timedOut, forceKilled,
+ * { status, signal, stdout, stderr, timedOut, aborted, forceKilled,
  *   outputLimitExceeded, error }.
  *
  * Options: cwd, env, timeoutMs, killAfterMs (SIGTERM->SIGKILL grace),
  * maxOutputBytes (per stream, retained), drainMs (post-exit pipe
  * drain grace before the group is killed), capture (false inherits
- * stdout/stderr instead of piping them).
+ * stdout/stderr instead of piping them), signal (AbortSignal; abort
+ * kills the group like a timeout, already-aborted never spawns).
  */
 export function runBoundedProcess(command, args = [], options = {}) {
   const timeoutMs = resolveBoundedTimeoutMs(options.timeoutMs);
@@ -62,7 +68,18 @@ export function runBoundedProcess(command, args = [], options = {}) {
   const maxOutputBytes = resolveBoundedMaxOutputBytes(options.maxOutputBytes);
   const drainMs = resolveBoundedTimeoutMs(options.drainMs, DEFAULT_DRAIN_MS);
   const capture = options.capture !== false;
+  const abortSignal = options.signal
+    && typeof options.signal.addEventListener === 'function'
+    ? options.signal : null;
   return new Promise((resolvePromise) => {
+    if (abortSignal?.aborted) {
+      resolvePromise({
+        status: null, signal: null, stdout: '', stderr: '',
+        timedOut: false, aborted: true, forceKilled: false,
+        outputLimitExceeded: false, error: null,
+      });
+      return;
+    }
     let child;
     try {
       child = spawn(command, args, {
@@ -79,8 +96,8 @@ export function runBoundedProcess(command, args = [], options = {}) {
     } catch (error) {
       resolvePromise({
         status: null, signal: null, stdout: '', stderr: '',
-        timedOut: false, forceKilled: false, outputLimitExceeded: false,
-        error,
+        timedOut: false, aborted: false, forceKilled: false,
+        outputLimitExceeded: false, error,
       });
       return;
     }
@@ -89,6 +106,7 @@ export function runBoundedProcess(command, args = [], options = {}) {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timedOut = false;
+    let aborted = false;
     let forceKilled = false;
     let outputLimitExceeded = false;
     let spawnError = null;
@@ -112,17 +130,32 @@ export function runBoundedProcess(command, args = [], options = {}) {
         killTree('SIGKILL');
       }, killAfterMs);
     };
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      killTree('SIGTERM');
+      scheduleForceKill();
+    };
     const settle = () => {
       if (settled) return;
       settled = true;
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (killHandle) clearTimeout(killHandle);
       if (drainHandle) clearTimeout(drainHandle);
+      if (abortSignal) {
+        try { abortSignal.removeEventListener('abort', onAbort); } catch { /* signal-like */ }
+      }
       resolvePromise({
         status: exitStatus, signal: exitSignal, stdout, stderr,
-        timedOut, forceKilled, outputLimitExceeded, error: spawnError,
+        timedOut, aborted, forceKilled, outputLimitExceeded, error: spawnError,
       });
     };
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      // The signal may have fired between the pre-spawn check and
+      // listener registration.
+      if (abortSignal.aborted) onAbort();
+    }
     // Retained output is capped per stream; past the cap the run is
     // killed and fails loud instead of buffering a runaway process
     // into driver memory. Chunks keep draining (discarded) so the

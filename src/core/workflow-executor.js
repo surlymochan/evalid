@@ -168,6 +168,13 @@
  * ignored, output cap; spawnSync no longer blocks the event loop
  * or holds the run lock unbounded) and js atoms (handler timeout
  * race); integrity v4 covers the atom bound config.
+ * M22 slice 22 (#297): cancellation reaches in-flight atoms — the
+ * abortSignal was only checked between atoms, so a cancel could
+ * not stop a running python/shell/js/agent atom and a single-phase
+ * run completed after cancellation. The signal now kills bounded
+ * subprocess groups, races JS handlers, propagates into
+ * agent_invoke / plugin / guard subprocesses via context, and the
+ * executor rejects AbortError instead of advancing the phase.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -1470,6 +1477,10 @@ export class WorkflowExecutor {
         phaseStartedAtMs, alreadyChecked: turnsCheckedAt,
       });
 
+      // M22 slice 22 (#297): cancel landing during the gate / turns
+      // check must not mark the phase completed.
+      this.ensureNotAborted();
+
       // Advance
       state.last_completed_phase = phase.id;
       state.completed_phases = [...(state.completed_phases || []), phase.id];
@@ -1496,6 +1507,8 @@ export class WorkflowExecutor {
         cost: phaseCost,
       });
     }
+
+    this.ensureNotAborted();
 
     console.log(`\n${'═'.repeat(60)}`);
     console.log(`✓ Workflow "${this.workflow.name}" completed`);
@@ -1657,6 +1670,7 @@ export class WorkflowExecutor {
         timeoutMs: resolveAtomTimeoutMs(def),
         maxOutputBytes: resolveAtomMaxOutputBytes(def),
         killAfterMs: resolveAtomKillAfterMs(def),
+        signal: this.abortSignal,
       });
       const stdout = result.stdout || '';
       const stderr = result.stderr || '';
@@ -1852,9 +1866,11 @@ export class WorkflowExecutor {
       // still merge into accounting.
       const output = {
         ...parsed,
-        ok: result.status === 0 && !result.timedOut && !result.outputLimitExceeded
+        ok: result.status === 0 && !result.timedOut && !result.aborted
+          && !result.outputLimitExceeded
           && !result.error && atomResultOk(parsed),
         ...(result.timedOut ? { timed_out: true, error: `python atom timed out after ${resolveAtomTimeoutMs(def)}ms` } : {}),
+        ...(result.aborted ? { canceled: true, status: 'canceled', error: 'python atom canceled' } : {}),
         ...(result.outputLimitExceeded ? { output_limit_exceeded: true, error: `python atom output exceeded ${resolveAtomMaxOutputBytes(def)} bytes` } : {}),
         ...(result.error ? { error: String(result.error.message || result.error) } : {}),
       };
@@ -1868,11 +1884,12 @@ export class WorkflowExecutor {
         exit_code: result.status ?? 1,
         signal: result.signal || null,
         timed_out: result.timedOut === true,
+        canceled: result.aborted === true,
         output_limit_exceeded: result.outputLimitExceeded === true,
         error: output.error || null,
         duration_ms: Date.now() - startedAt,
       });
-      return output;
+      return this.finishAtom(output);
 
     } else if (def.type === 'shell') {
       const scriptPath = resolve(ROOT, def.script);
@@ -1890,6 +1907,7 @@ export class WorkflowExecutor {
         timeoutMs: resolveAtomTimeoutMs(def),
         maxOutputBytes: resolveAtomMaxOutputBytes(def),
         killAfterMs: resolveAtomKillAfterMs(def),
+        signal: this.abortSignal,
       });
       const stdout = result.stdout || '';
       const stderr = result.stderr || '';
@@ -1982,9 +2000,11 @@ export class WorkflowExecutor {
         ...(mergedUsage.total ? { total_tokens: mergedUsage.total } : {}),
         // M22 slice 20 (#293): bound outcomes fail the atom even
         // when the partial report claims ok (see python branch).
-        ok: result.status === 0 && !result.timedOut && !result.outputLimitExceeded
+        ok: result.status === 0 && !result.timedOut && !result.aborted
+          && !result.outputLimitExceeded
           && !result.error && atomResultOk(parsed),
         ...(result.timedOut ? { timed_out: true, error: `shell atom timed out after ${resolveAtomTimeoutMs(def)}ms` } : {}),
+        ...(result.aborted ? { canceled: true, status: 'canceled', error: 'shell atom canceled' } : {}),
         ...(result.outputLimitExceeded ? { output_limit_exceeded: true, error: `shell atom output exceeded ${resolveAtomMaxOutputBytes(def)} bytes` } : {}),
         ...(result.error ? { error: String(result.error.message || result.error) } : {}),
       };
@@ -1998,11 +2018,12 @@ export class WorkflowExecutor {
         exit_code: result.status ?? 1,
         signal: result.signal || null,
         timed_out: result.timedOut === true,
+        canceled: result.aborted === true,
         output_limit_exceeded: result.outputLimitExceeded === true,
         error: output.error || null,
         duration_ms: Date.now() - startedAt,
       });
-      return output;
+      return this.finishAtom(output);
 
     } else if (def.type === 'js') {
       const modulePath = resolve(ROOT, def.module);
@@ -2026,9 +2047,15 @@ export class WorkflowExecutor {
         // on. The handler itself cannot be killed in-process (its
         // late result/rejection is consumed by the race), so the
         // bound is on run progression and accounting.
+        // M22 slice 22 (#297): race cancellation the same way, and
+        // hand the handler the signal so subprocess-spawning JS
+        // atoms (plugin.run, workflow.guard) kill their child
+        // instead of leaving it running past the cancel.
         const timeoutMs = resolveAtomTimeoutMs(def);
         let timeoutHandle = null;
+        let onAbort = null;
         const timedOut = Symbol('js-atom-timeout');
+        const canceled = Symbol('js-atom-canceled');
         try {
           output = await Promise.race([
             (async () => {
@@ -2045,17 +2072,32 @@ export class WorkflowExecutor {
                 changeId: this.changeId,
                 input: this.input,
                 runtime: this.runtime,
+                abortSignal: this.abortSignal,
               });
             })(),
             new Promise((resolvePromise) => {
               timeoutHandle = setTimeout(() => resolvePromise(timedOut), timeoutMs);
             }),
+            new Promise((resolvePromise) => {
+              if (!this.abortSignal) return;
+              if (this.abortSignal.aborted) {
+                resolvePromise(canceled);
+                return;
+              }
+              onAbort = () => resolvePromise(canceled);
+              this.abortSignal.addEventListener('abort', onAbort, { once: true });
+            }),
           ]);
         } finally {
           if (timeoutHandle) clearTimeout(timeoutHandle);
+          if (onAbort && this.abortSignal) {
+            try { this.abortSignal.removeEventListener('abort', onAbort); } catch { /* signal-like */ }
+          }
         }
         if (output === timedOut) {
           output = { ok: false, timed_out: true, error: `js atom timed out after ${timeoutMs}ms` };
+        } else if (output === canceled) {
+          output = { ok: false, canceled: true, status: 'canceled', error: 'js atom canceled' };
         }
       } catch (error) {
         output = this.thrownAtomOutput(error);
@@ -2086,10 +2128,11 @@ export class WorkflowExecutor {
         adapter_reason: finalOutput.adapter_reason || null,
         artifact_type: finalOutput.artifact?.type || null,
         timed_out: finalOutput.timed_out === true,
+        canceled: finalOutput.canceled === true,
         error: typeof finalOutput.error === 'string' ? finalOutput.error : null,
         duration_ms: Date.now() - startedAt,
       });
-      return finalOutput;
+      return this.finishAtom(finalOutput);
     } else if (def.type === 'agent_invoke') {
       const modPath = resolve(ROOT, def.module);
       if (!existsSync(modPath)) {
@@ -2109,6 +2152,7 @@ export class WorkflowExecutor {
           changeId: this.changeId,
           input: this.input,
           runtime: this.runtime,
+          abortSignal: this.abortSignal,
           atomDef: { id: atomRef.id, ...def },
         });
       } catch (error) {
@@ -2142,6 +2186,7 @@ export class WorkflowExecutor {
         exit_code: finalOutput.code ?? null,
         signal: finalOutput.signal || null,
         timed_out: finalOutput.timed_out === true,
+        canceled: finalOutput.canceled === true,
         force_killed: finalOutput.force_killed === true,
         output_limit_exceeded: finalOutput.output_limit_exceeded === true,
         attempts: finalOutput.attempts || null,
@@ -2151,7 +2196,7 @@ export class WorkflowExecutor {
         stderr_tail: tail(finalOutput.stderr),
         duration_ms: Date.now() - startedAt,
       });
-      return finalOutput;
+      return this.finishAtom(finalOutput);
     }
 
     return { ok: false, error: `Unknown atom type: ${def.type}` };
@@ -2983,6 +3028,15 @@ export class WorkflowExecutor {
       error.name = 'AbortError';
       throw error;
     }
+  }
+
+  // M22 slice 22 (#297): an atom that was cancelled in flight (or
+  // finished just as cancel landed) must not let the phase advance
+  // or the workflow complete. Capture/log/cost already happened in
+  // the branch; only then does cancellation reject the run.
+  finishAtom(output) {
+    this.ensureNotAborted();
+    return output;
   }
 
   loadArtifactPayload(artPath) {
