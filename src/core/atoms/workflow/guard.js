@@ -100,17 +100,19 @@ export async function workflowGuard(input = {}, context = {}) {
     env,
     capture: false,
     timeoutMs: resolveBoundedTimeoutMs(input.timeout_ms),
+    signal: context.abortSignal || null,
   });
 
   if (result.error) {
     throw result.error;
   }
-  if (result.timedOut || result.status !== 0) {
+  if (result.timedOut || result.aborted || result.status !== 0) {
     return {
       ok: false,
       status: result.status,
       signal: result.signal || null,
       timed_out: result.timedOut === true,
+      canceled: result.aborted === true,
       workflow_state: nextState,
     };
   }

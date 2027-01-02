@@ -26,6 +26,7 @@ export async function pluginRun(input = {}, context = {}) {
       type, ref, payload, projectRoot,
       timeoutMs: resolveBoundedTimeoutMs(input.timeout_ms, 60000),
       maxOutputBytes: resolveBoundedMaxOutputBytes(input.max_output_bytes),
+      signal: context.abortSignal || null,
     });
 
   const output = {
@@ -41,6 +42,7 @@ export async function pluginRun(input = {}, context = {}) {
   writeJsonFile(outputPath, output);
   return {
     ok: result.status !== 'error',
+    canceled: result.canceled === true,
     plugin_result_file: outputPath,
     result,
   };
@@ -59,7 +61,7 @@ function dryRunResult(type, ref, payload) {
   };
 }
 
-async function executePlugin({ type, ref, payload, projectRoot, timeoutMs, maxOutputBytes }) {
+async function executePlugin({ type, ref, payload, projectRoot, timeoutMs, maxOutputBytes, signal = null }) {
   if (type !== 'script') {
     return { status: 'error', error: `Non-dry-run ${type} plugins are not supported by the generic v1 provider` };
   }
@@ -73,18 +75,20 @@ async function executePlugin({ type, ref, payload, projectRoot, timeoutMs, maxOu
     cwd: projectRoot,
     timeoutMs,
     maxOutputBytes,
+    signal,
     env: {
       ...process.env,
       PAYLOAD: JSON.stringify(payload),
     },
   });
-  const ok = result.status === 0 && !result.timedOut
+  const ok = result.status === 0 && !result.timedOut && !result.aborted
     && !result.outputLimitExceeded && !result.error;
   return {
     status: ok ? 'ok' : 'error',
     exit_code: result.status,
     signal: result.signal || null,
     timed_out: result.timedOut === true,
+    canceled: result.aborted === true,
     output_limit_exceeded: result.outputLimitExceeded === true,
     ...(result.error ? { error: String(result.error.message || result.error) } : {}),
     duration_ms: Date.now() - started,

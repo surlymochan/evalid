@@ -31,6 +31,9 @@ const KNOWN_ADAPTERS = new Set(['codex_cli', 'claude_cli', 'pencil_cli', 'stub']
 
 export default async function agentInvoke(args, context) {
   const { workflow, phase, projectRoot, changeId, atomDef } = context;
+  if (context.abortSignal?.aborted) {
+    return { ok: false, status: 'canceled', canceled: true, error: 'agent_invoke canceled' };
+  }
   const track = workflow.track || atomDef.track || 'heavy';
   const changeDir = resolve(projectRoot, 'specs', 'changes', changeId);
   const agentCfg = atomDef.agent_config || {};
@@ -155,6 +158,7 @@ export default async function agentInvoke(args, context) {
       atomId: taskPackage.atom_id,
       missionId: context.runtime?.missionId || null,
       adapterName: 'codex_cli',
+      signal: context.abortSignal || null,
     });
     return {
       ...result,
@@ -179,6 +183,7 @@ export default async function agentInvoke(args, context) {
       atomId: taskPackage.atom_id,
       missionId: context.runtime?.missionId || null,
       adapterName: 'claude_cli',
+      signal: context.abortSignal || null,
     });
     return {
       ...result,
@@ -201,6 +206,7 @@ export default async function agentInvoke(args, context) {
       previewArtifact: resolveChangePath(projectRoot, changeId, 'pencil_preview.png'),
       exportPreview: stubCfg.write_pen === true,
       model: agentCfg.model || null,
+      signal: context.abortSignal || null,
     });
     return {
       ...result,
@@ -522,6 +528,18 @@ function pathInsideProject(projectRoot, target) {
 
 async function runProc(cmd, args, opts) {
   return new Promise((resolve, reject) => {
+    const abortSignal = opts.signal
+      && typeof opts.signal.addEventListener === 'function'
+      ? opts.signal : null;
+    if (abortSignal?.aborted) {
+      resolve({
+        code: null, signal: null, stdout: '',
+        stderr: '[agent_invoke] canceled before spawn',
+        timedOut: false, canceled: true, forceKilled: false,
+        earlyArtifactExit: false, outputLimitExceeded: false, artifact: null,
+      });
+      return;
+    }
     // M22 slice 19 (#291): own process group on POSIX so a timeout /
     // early-exit / output-limit kill reaches the whole tree — killing
     // only the direct child let a backgrounded grandchild keep
@@ -538,6 +556,7 @@ async function runProc(cmd, args, opts) {
     const maxOutputBytes = opts.maxOutputBytes || DEFAULT_MAX_CLI_OUTPUT_BYTES;
     let outputLimitExceeded = false;
     let timedOut = false;
+    let canceled = false;
     let settled = false;
     let forceKilled = false;
     let earlyArtifactExit = false;
@@ -561,6 +580,28 @@ async function runProc(cmd, args, opts) {
         killTree('SIGKILL');
       }, killAfterMs);
     };
+    // M22 slice 22 (#297): cancellation kills the agent process
+    // group like a timeout — before this, cancel waited out the
+    // whole CLI run (and its retries) before taking effect.
+    const onAbort = () => {
+      if (settled || canceled) return;
+      canceled = true;
+      stderr += '\n[agent_invoke] canceled; killing agent process';
+      killTree('SIGTERM');
+      scheduleForceKill();
+    };
+    const cleanup = () => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (killHandle) clearTimeout(killHandle);
+      if (artifactPollHandle) clearInterval(artifactPollHandle);
+      if (abortSignal) {
+        try { abortSignal.removeEventListener('abort', onAbort); } catch { /* signal-like */ }
+      }
+    };
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      if (abortSignal.aborted) onAbort();
+    }
     // M22 slice 19 (#291): retained output is capped per stream;
     // past the cap the run is killed and fails loud instead of
     // buffering a runaway CLI into driver memory. Chunks keep
@@ -598,23 +639,19 @@ async function runProc(cmd, args, opts) {
     });
     child.stderr.on('data', (d) => { noteOutput('stderr', d); });
     child.on('error', (error) => {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      if (killHandle) clearTimeout(killHandle);
-      if (artifactPollHandle) clearInterval(artifactPollHandle);
+      cleanup();
       reject(error);
     });
     child.on('close', (code, signal) => {
       if (settled) return;
       settled = true;
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      if (killHandle) clearTimeout(killHandle);
-      if (artifactPollHandle) clearInterval(artifactPollHandle);
-      resolve({ code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact: resolvedArtifact });
+      cleanup();
+      resolve({ code, signal, stdout, stderr, timedOut, canceled, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact: resolvedArtifact });
     });
     if (opts.expectedArtifact && opts.earlyArtifactExit !== false) {
       const artifactPollMs = opts.artifactPollMs || 100;
       artifactPollHandle = setInterval(() => {
-        if (settled || resolvedArtifact) return;
+        if (settled || canceled || resolvedArtifact) return;
         if (!existsSync(opts.expectedArtifact)) return;
         if (!artifactChanged(opts.expectedArtifact, opts.artifactBaseline ?? null)) return;
         try {
@@ -659,12 +696,39 @@ function readFreshArtifactJson(expectedPath, baseline = null) {
   return null;
 }
 
-async function resolveOutputJson(expectedPath, timeoutMs, baseline = null) {
+// M22 slice 22 (#297): waits inside agent_invoke (post-exit
+// artifact settle, retry delay) are cancellation points too —
+// sleeping through them relaunched / recovered a cancelled run.
+function sleepAbortable(ms, signal) {
+  return new Promise((resolveSleep) => {
+    if (signal?.aborted) {
+      resolveSleep();
+      return;
+    }
+    let onAbort = null;
+    const handle = setTimeout(() => {
+      if (onAbort && signal) {
+        try { signal.removeEventListener('abort', onAbort); } catch { /* signal-like */ }
+      }
+      resolveSleep();
+    }, ms);
+    if (signal && typeof signal.addEventListener === 'function') {
+      onAbort = () => {
+        clearTimeout(handle);
+        resolveSleep();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+async function resolveOutputJson(expectedPath, timeoutMs, baseline = null, signal = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (signal?.aborted) return null;
     const output = readFreshArtifactJson(expectedPath, baseline);
     if (output != null) return output;
-    await new Promise((r) => setTimeout(r, 500));
+    await sleepAbortable(500, signal);
   }
   return null;
 }
@@ -675,11 +739,14 @@ async function resolveOutputJson(expectedPath, timeoutMs, baseline = null) {
 // recovered by a late artifact, so the wait was pure burn,
 // multiplied by retries. Only a clean exit still waits (artifact
 // flush lag); every other outcome reads the artifact once, now.
-async function settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact, artifactBaseline }) {
+async function settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, canceled, signal, expectedArtifact, artifactBaseline }) {
+  // A cancelled run is never recovered into a pass by an artifact
+  // that landed before / during the kill.
+  if (canceled || signal?.aborted) return null;
   const immediate = artifact || readFreshArtifactJson(expectedArtifact, artifactBaseline);
   if (immediate != null) return immediate;
   if (code === 0 && !outputLimitExceeded && !extractCliError(stdout)) {
-    return resolveOutputJson(expectedArtifact, 10_000, artifactBaseline);
+    return resolveOutputJson(expectedArtifact, 10_000, artifactBaseline, signal);
   }
   return null;
 }
@@ -693,25 +760,25 @@ async function runCodexExec(prompt, opts) {
   const sink = createAgentStreamSink(opts);
   const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
-    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact: opts.expectedArtifact, artifactBaseline });
+    let { code, signal, stdout, stderr, timedOut, canceled, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('codex', args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, signal: opts.signal || null, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, canceled, signal: opts.signal || null, expectedArtifact: opts.expectedArtifact, artifactBaseline });
     let timedOutRecovered = false;
     if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
-    if (output && !artifactReportsFailure(output) && timedOut && !outputLimitExceeded) {
+    if (output && !artifactReportsFailure(output) && timedOut && !canceled && !outputLimitExceeded) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !outputLimitExceeded) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !canceled && !outputLimitExceeded) {
       code = 0;
       signal = null;
     }
-    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
+    return { code, signal, stdout, stderr, artifact: output, timedOut, canceled, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
   } finally {
     if (sink) await sink.close().catch(() => {});
   }
@@ -721,28 +788,28 @@ async function runClaudeCli(prompt, opts) {
   const sink = createAgentStreamSink(opts);
   const artifactBaseline = artifactStamp(opts.expectedArtifact);
   try {
-    let { code, signal, stdout, stderr, timedOut, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('claude', [
+    let { code, signal, stdout, stderr, timedOut, canceled, forceKilled, earlyArtifactExit, outputLimitExceeded, artifact } = await runProc('claude', [
       '-p', '--dangerously-skip-permissions', '--no-session-persistence',
       '--output-format', 'stream-json', '--verbose', prompt,
-    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, onData: sink ? (chunk) => sink.push(chunk) : null });
-    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, expectedArtifact: opts.expectedArtifact, artifactBaseline });
+    ], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, killAfterMs: opts.killAfterMs, maxOutputBytes: opts.maxOutputBytes, input: '', expectedArtifact: opts.expectedArtifact, artifactBaseline, signal: opts.signal || null, onData: sink ? (chunk) => sink.push(chunk) : null });
+    const output = await settleCliArtifact({ artifact, code, stdout, outputLimitExceeded, canceled, signal: opts.signal || null, expectedArtifact: opts.expectedArtifact, artifactBaseline });
     let timedOutRecovered = false;
     if (output != null && artifactReportsFailure(output) && code === 0) {
       code = 1;
       stderr += '\n[agent_invoke] fresh artifact reports failure; not accepting it as a pass';
     }
-    if (output && !artifactReportsFailure(output) && timedOut && !outputLimitExceeded) {
+    if (output && !artifactReportsFailure(output) && timedOut && !canceled && !outputLimitExceeded) {
       timedOutRecovered = true;
       code = 0;
       signal = null;
       timedOut = false;
       stderr += '\n[agent_invoke] valid artifact detected after timeout; accepting artifact output';
     }
-    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !outputLimitExceeded) {
+    if (output && !artifactReportsFailure(output) && earlyArtifactExit && !canceled && !outputLimitExceeded) {
       code = 0;
       signal = null;
     }
-    return { code, signal, stdout, stderr, artifact: output, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
+    return { code, signal, stdout, stderr, artifact: output, timedOut, canceled, forceKilled, timedOutRecovered, earlyArtifactExit, outputLimitExceeded };
   } finally {
     if (sink) await sink.close().catch(() => {});
   }
@@ -763,23 +830,24 @@ async function runPencilCli(prompt, opts) {
     args.push('--export', opts.previewArtifact, '--export-type', 'png');
   }
   const artifactBaseline = artifactStamp(outputPath);
-  let { code, signal, stdout, stderr, timedOut, forceKilled, outputLimitExceeded } = await runProc('pencil', args, {
+  let { code, signal, stdout, stderr, timedOut, canceled, forceKilled, outputLimitExceeded } = await runProc('pencil', args, {
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs,
     killAfterMs: opts.killAfterMs,
     maxOutputBytes: opts.maxOutputBytes,
+    signal: opts.signal || null,
     input: '',
   });
   const artifact = resolvePencilArtifact(outputPath, opts, { requirePreview: code !== 0 || timedOut });
   let artifactRecovered = false;
-  if (artifact && (code !== 0 || timedOut) && !outputLimitExceeded && artifactChanged(outputPath, artifactBaseline)) {
+  if (artifact && (code !== 0 || timedOut) && !canceled && !outputLimitExceeded && artifactChanged(outputPath, artifactBaseline)) {
     artifactRecovered = true;
     code = 0;
     signal = null;
     timedOut = false;
     stderr += '\n[agent_invoke] valid pencil artifact detected despite CLI failure; accepting artifact output';
   }
-  return { code, signal, stdout, stderr, artifact, timedOut, forceKilled, artifactRecovered, outputLimitExceeded };
+  return { code, signal, stdout, stderr, artifact, timedOut, canceled, forceKilled, artifactRecovered, outputLimitExceeded };
 }
 
 function resolvePencilArtifact(outputPath, opts, { requirePreview = false } = {}) {
@@ -813,13 +881,18 @@ async function runWithRetry(label, runner, prompt, opts) {
       return finalizeAttemptSeries(label, attempts);
     }
     if (retryDelayMs > 0) {
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+      await sleepAbortable(retryDelayMs, opts.signal || null);
+    }
+    if (opts.signal?.aborted) {
+      return finalizeAttemptSeries(label, attempts);
     }
   }
   return finalizeAttemptSeries(label, attempts);
 }
 
 function shouldRetry(result) {
+  // M22 slice 22 (#297): a cancelled attempt is never retried.
+  if (result.canceled) return false;
   // M22 slice 19 (#291): a runaway-output kill is deterministic —
   // retrying it just burns the same flood again per attempt.
   if (result.outputLimitExceeded) return false;
@@ -927,7 +1000,7 @@ function extractCliUsage(stdout) {
 
 function finalizeAttemptSeries(label, attempts) {
   const last = attempts[attempts.length - 1] || {};
-  const succeeded = last.code === 0 && !last.timedOut && last.cli_error !== true && !last.outputLimitExceeded;
+  const succeeded = last.code === 0 && !last.timedOut && !last.canceled && last.cli_error !== true && !last.outputLimitExceeded;
   const retriesUsed = Math.max(0, attempts.length - 1);
   const attemptUsage = attempts.map((attempt) => extractCliUsage(attempt.stdout));
   const totalUsage = attemptUsage.reduce((acc, usage) => {
@@ -944,7 +1017,7 @@ function finalizeAttemptSeries(label, attempts) {
     Object.entries(totalUsage).filter(([, value]) => value > 0));
   return {
     ok: succeeded,
-    status: succeeded ? `${label}_completed` : (last.timedOut ? `${label}_timed_out` : `${label}_failed`),
+    status: succeeded ? `${label}_completed` : (last.canceled ? `${label}_canceled` : (last.timedOut ? `${label}_timed_out` : `${label}_failed`)),
     cli_error: last.cli_error === true,
     code: last.code,
     signal: last.signal || null,
@@ -953,15 +1026,17 @@ function finalizeAttemptSeries(label, attempts) {
     artifact: last.artifact || null,
     ...usageFields,
     timed_out: last.timedOut === true,
+    canceled: last.canceled === true,
     force_killed: last.forceKilled === true,
     output_limit_exceeded: last.outputLimitExceeded === true,
     attempts: attempts.length,
     retries_used: retriesUsed,
-    attempt_results: attempts.map(({ attempt, code, signal, timedOut, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered, outputLimitExceeded }, index) => ({
+    attempt_results: attempts.map(({ attempt, code, signal, timedOut, canceled, forceKilled, timedOutRecovered, earlyArtifactExit, artifactRecovered, outputLimitExceeded }, index) => ({
       attempt,
       code,
       signal: signal || null,
       timed_out: timedOut === true,
+      canceled: canceled === true,
       force_killed: forceKilled === true,
       timed_out_recovered: timedOutRecovered === true,
       early_artifact_exit: earlyArtifactExit === true,
