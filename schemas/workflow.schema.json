@@ -56,9 +56,11 @@
           },
           "condition": {
             "type": "object",
-            "description": "Skip phase unless condition met",
+            "description": "Skip phase unless condition met. M22 slice 23 (#299): both keys are required and unknown keys are rejected — a typo'd input_field silently skipped the phase (undefined !== equals) and an empty condition silently always ran it.",
+            "required": ["input_field", "equals"],
+            "additionalProperties": false,
             "properties": {
-              "input_field": { "type": "string" },
+              "input_field": { "type": "string", "minLength": 1 },
               "equals": {}
             }
           },
@@ -67,6 +69,7 @@
             "items": {
               "type": "object",
               "required": ["id"],
+              "additionalProperties": false,
               "properties": {
                 "id": { "type": "string" },
                 "with": { "type": "object" },
@@ -87,8 +90,10 @@
             "type": "array",
             "items": {
               "type": "object",
+              "required": ["phase_artifact"],
+              "additionalProperties": false,
               "properties": {
-                "phase_artifact": { "type": "string" },
+                "phase_artifact": { "type": "string", "minLength": 1 },
                 "predicate": { "type": "string", "enum": ["exists", "nonempty", "equals", "truthy"] },
                 "value": {}
               }
@@ -99,6 +104,7 @@
             "items": {
               "type": "object",
               "required": ["path"],
+              "additionalProperties": false,
               "properties": {
                 "path": { "type": "string" },
                 "optional": { "type": "boolean", "default": false }
@@ -108,6 +114,7 @@
           "gate": {
             "type": "object",
             "required": ["type"],
+            "additionalProperties": false,
             "properties": {
               "type": { "type": "string", "enum": ["deterministic", "artifact-verify", "llm-judge", "human", "skip"] },
               "atom": { "type": "string" },

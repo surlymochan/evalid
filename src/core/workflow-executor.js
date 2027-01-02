@@ -175,6 +175,12 @@
  * subprocess groups, races JS handlers, propagates into
  * agent_invoke / plugin / guard subprocesses via context, and the
  * executor rejects AbortError instead of advancing the phase.
+ * M22 slice 23 (#299): vacuous gate/condition definitions fail loud — a
+ * deterministic gate with no atom and an artifact-verify gate
+ * with no required artifacts passed checking nothing, a typo'd
+ * condition input_field silently skipped a required phase while
+ * the workflow completed, and an empty condition always ran.
+ * Loader schema/semantic checks reject the same shapes at load.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -1102,6 +1108,30 @@ export class WorkflowExecutor {
         mission_id: this.runtime.missionId || null,
         workflow_integrity_digest: this.workflowManifest.digest,
       });
+
+      // M22 slice 23 (#299): a malformed condition must fail loud, not
+      // silently decide the phase. A typo'd input_field read
+      // input[undefined] !== equals and skipped a required phase
+      // while the workflow completed; an empty condition {}
+      // compared undefined === undefined and always ran. The
+      // loader schema rejects these shapes too; this is the
+      // direct-construction backstop (same class as slice 14's
+      // unknown precondition predicate).
+      if (phase.condition !== undefined && phase.condition !== null) {
+        const condition = phase.condition;
+        const unknownKeys = (condition && typeof condition === 'object' && !Array.isArray(condition))
+          ? Object.keys(condition).filter((key) => key !== 'input_field' && key !== 'equals')
+          : [];
+        if (!condition || typeof condition !== 'object' || Array.isArray(condition)
+          || typeof condition.input_field !== 'string' || condition.input_field.length === 0
+          || !Object.hasOwn(condition, 'equals') || unknownKeys.length > 0) {
+          this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+          this.fail(phase, 'invalid_condition',
+            `phase "${phase.id}" condition must be { input_field: <non-empty string>, equals: <value> } `
+            + `with no other keys; got ${safeJson(condition)} — fix the workflow definition`);
+          return;
+        }
+      }
 
       // Condition check (skip if not applicable)
       if (phase.condition) {
@@ -2267,6 +2297,19 @@ export class WorkflowExecutor {
 
   async runGate(phase) {
     const gate = phase.gate;
+    // M22 slice 23 (#299): unknown gate keys are a typo'd definition
+    // (e.g. `atoms:` for `atom:`, `on_fial:` for `on_fail:`) —
+    // the gate must fail loud instead of silently checking
+    // nothing or defaulting its failure mode. The loader schema
+    // rejects these too; this covers direct construction.
+    if (gate && typeof gate === 'object') {
+      const unknownKeys = Object.keys(gate)
+        .filter((key) => !['type', 'atom', 'with', 'on_fail'].includes(key));
+      if (unknownKeys.length > 0) {
+        return { ok: false, verdict: 'gate_misconfigured',
+          error: `phase "${phase.id}" gate has unknown key(s) ${unknownKeys.join(', ')} — fix the workflow definition` };
+      }
+    }
     if (!gate || gate.type === 'skip') return { ok: true };
 
     switch (gate.type) {
@@ -2282,11 +2325,22 @@ export class WorkflowExecutor {
           const result = await this.runAtom({ id: gate.atom, with: gate.with }, phase);
           return result;
         }
-        return { ok: true }; // no gate atom = pass
+        // M22 slice 23 (#299): no gate atom used to pass — a deterministic
+        // gate that checks nothing is a definition error (typo'd
+        // or dropped `atom:`), not a verdict.
+        return { ok: false, verdict: 'gate_misconfigured',
+          error: `phase "${phase.id}" deterministic gate has no atom — it would check nothing and pass` };
       }
 
       case 'artifact-verify': {
         const artifacts = phase.artifacts || [];
+        // M22 slice 23 (#299): with no required artifacts the loop below
+        // finds nothing missing and passes vacuously — the gate
+        // verified no evidence at all.
+        if (!artifacts.some((art) => !art.optional)) {
+          return { ok: false, verdict: 'gate_misconfigured',
+            error: `phase "${phase.id}" artifact-verify gate has no required artifacts — it would pass vacuously` };
+        }
         const missing = [];
         for (const art of artifacts) {
           if (art.optional) continue;
