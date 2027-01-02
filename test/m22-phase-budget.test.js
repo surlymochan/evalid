@@ -4066,3 +4066,147 @@ describe('M22 slice 22 audit fixes (#297)', () => {
     }
   });
 });
+
+// M22 slice 23 (#299): vacuous gate/condition definitions. A
+// deterministic gate with no atom and an artifact-verify gate with
+// no required artifacts passed checking nothing; a typo'd
+// condition input_field silently skipped a required phase while
+// the workflow completed, and an empty condition always ran. The
+// loader schema accepted all of these shapes.
+describe('M22 slice 23 audit fixes (#299)', () => {
+  const phase23 = (over = {}) => ({
+    id: 'verify', label: 'verify', required: true,
+    atoms: [{ id: 'A.test' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make23(projectRoot, phase, input = {}) {
+    seedChange(projectRoot, 'chg-m22s23');
+    const marker = resolve(projectRoot, 'marker.txt');
+    const registry = mockRegistry(projectRoot, 'A.test',
+      `import { writeFileSync } from 'node:fs';\n`
+      + `export default async function run() { writeFileSync(${JSON.stringify(marker)}, 'ran'); return { ok: true }; }`);
+    return {
+      marker,
+      executor: new WorkflowExecutor({
+        workflow: WORKFLOW, phases: [phase], registry,
+        projectRoot, changeId: 'chg-m22s23',
+        input: { remote_available: true, ...input }, exitOnFailure: false,
+      }),
+    };
+  }
+
+  test('deterministic gate without an atom fails loud instead of passing', async () => {
+    for (const gate of [
+      { type: 'deterministic', on_fail: 'stop' },
+      { type: 'deterministic', atoms: 'A.test', on_fail: 'stop' },
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-detgate-'));
+      try {
+        const { executor } = make23(projectRoot, phase23({ gate }));
+        await assert.rejects(() => executor.run(), /gate_failed/);
+        const log = readLog(projectRoot);
+        assert.equal(log.some((entry) => entry.kind === 'workflow_completed'), false);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('artifact-verify gate with no required artifacts fails loud', async () => {
+    for (const over of [
+      { gate: { type: 'artifact-verify', on_fail: 'stop' } },
+      { artifacts: [], gate: { type: 'artifact-verify', on_fail: 'stop' } },
+      { artifacts: [{ path: 'evidence.json', optional: true }],
+        gate: { type: 'artifact-verify', on_fail: 'stop' } },
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-artgate-'));
+      try {
+        const { executor } = make23(projectRoot, phase23(over));
+        await assert.rejects(() => executor.run(), /gate_failed/);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('malformed condition fails loud instead of silently skipping or running', async () => {
+    for (const condition of [
+      { input_filed: 'mode', equals: 'full' },
+      {},
+      { input_field: 'mode' },
+      { equals: 'full' },
+      { input_field: '', equals: 'full' },
+      { input_field: 'mode', equals: 'full', extra: true },
+      'mode=full',
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-cond-'));
+      try {
+        const { executor, marker } = make23(
+          projectRoot, phase23({ condition }), { mode: 'full' });
+        await assert.rejects(() => executor.run(), /invalid_condition/);
+        assert.equal(existsSync(marker), false);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('proper condition still runs on match and skips on mismatch', async () => {
+    const condition = { input_field: 'mode', equals: 'full' };
+    const matchRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-condmatch-'));
+    try {
+      const { executor, marker } = make23(
+        matchRoot, phase23({ condition }), { mode: 'full' });
+      await executor.run();
+      assert.equal(existsSync(marker), true);
+    } finally {
+      rmSync(matchRoot, { recursive: true, force: true });
+    }
+    const missRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-condmiss-'));
+    try {
+      const { executor, marker } = make23(
+        missRoot, phase23({ condition }), { mode: 'lite' });
+      await executor.run();
+      assert.equal(existsSync(marker), false);
+    } finally {
+      rmSync(missRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('loader rejects vacuous gate and typo condition definitions', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s23-loader-'));
+    try {
+      const write = (name, phaseLines) => {
+        const path = resolve(projectRoot, name);
+        writeFileSync(path, [
+          'name: probe', 'version: 1', 'track: lite', 'requires: {}', 'phases:',
+          '  - id: verify', '    label: verify', '    required: true',
+          ...phaseLines, '',
+        ].join('\n'), 'utf8');
+        return path;
+      };
+      assert.throws(
+        () => loadWorkflow(write('typo.yaml', [
+          '    condition: { input_filed: mode, equals: full }',
+          '    atoms: []',
+          '    gate: { type: deterministic, atoms: A.test, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /schema validation failed/);
+      assert.throws(
+        () => loadWorkflow(write('detgate.yaml', [
+          '    atoms: []',
+          '    gate: { type: deterministic, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /deterministic gate has no atom/);
+      assert.throws(
+        () => loadWorkflow(write('artgate.yaml', [
+          '    atoms: []',
+          '    artifacts: [{ path: evidence.json, optional: true }]',
+          '    gate: { type: artifact-verify, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /artifact-verify gate has no required artifacts/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});

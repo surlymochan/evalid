@@ -112,6 +112,18 @@ export function load(workflowPath, { skipRuntimeChecks = false } = {}) {
         errors.push(`Phase "${phase.id}" gate: unknown atom "${phase.gate.atom}"`);
       }
     }
+    // M22 slice 23 (#299): a gate that checks nothing must not load as a
+    // passing gate — a deterministic gate with no atom (e.g. the
+    // key typo'd as `atoms:`) returned ok:true, and an
+    // artifact-verify gate with no required artifacts passed
+    // vacuously. Same typo class as slice 19's unknown adapter.
+    if (phase.gate?.type === 'deterministic' && !phase.gate.atom) {
+      errors.push(`Phase "${phase.id}" gate: deterministic gate has no atom — it would check nothing and pass`);
+    }
+    if (phase.gate?.type === 'artifact-verify'
+      && !(phase.artifacts || []).some((artifact) => !artifact.optional)) {
+      errors.push(`Phase "${phase.id}" gate: artifact-verify gate has no required artifacts — it would pass vacuously`);
+    }
   }
 
   if (errors.length > 0) {
