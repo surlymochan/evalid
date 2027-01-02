@@ -181,6 +181,14 @@
  * condition input_field silently skipped a required phase while
  * the workflow completed, and an empty condition always ran.
  * Loader schema/semantic checks reject the same shapes at load.
+ * M22 slice 24 (#301): skip markers must not remove the
+ * verification spine — lite_skip / skip_when_local_only on an
+ * I6/J1/J6 atom, or a lite_skip phase containing one (atom or
+ * gate atom), silently dropped the spine from lite/local-only
+ * runs, and budget auto-advance advanced past a failed spine
+ * GATE atom (the atom path already checked isSpineAtom, the
+ * gate path did not). Loader rejects the shapes; the executor
+ * fails loud `spine_skip_forbidden` on direct construction.
  */
 
 import { appendFileSync, copyFileSync, existsSync, lstatSync, realpathSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'fs';
@@ -191,7 +199,9 @@ import { randomUUID } from 'crypto';
 import { appendExecutionLog, appendExecutionLogSync } from './execution-log.js';
 import { addTokenUsage, buildPhaseCostReport, emptyTokenUsage, extractTokenUsage, phaseCostLedgerRows } from './phase-cost.js';
 import { createConcurrencyPolicy } from './concurrency-policy.js';
-import { buildWorkflowManifest } from './workflow-integrity.js';
+import { buildWorkflowManifest, isSpineAtom, spineSkipViolations } from './workflow-integrity.js';
+
+export { isSpineAtom };
 import { isValidIdSegment, foldIdSegment } from './id-segment.js';
 import { assertNotSymlink, assertStateDirNotSymlink, assertStatePathNotSymlink, isSymlinkPath } from './run-lock.js';
 import {
@@ -381,13 +391,9 @@ function safeJson(value) {
   }
 }
 
-// Verification spine (M21 #246): these atoms' failures are never
-// auto-advanced past, even when a phase turn budget is exceeded.
-const SPINE_ATOM_PREFIXES = ['I6', 'J1.', 'J6.'];
-
-export function isSpineAtom(atomId) {
-  return SPINE_ATOM_PREFIXES.some((prefix) => String(atomId || '').startsWith(prefix));
-}
+// Verification spine (M21 #246, M22 slice 24 #301): isSpineAtom /
+// spineSkipViolations live in workflow-integrity.js, shared with
+// the loader; re-exported above for existing importers.
 
 // M22 slice 1 (#255): what exceeding a phase turn_budget does.
 // `auto_advance` is the M21 ceremony behaviour; `fail_loud` stops the
@@ -1109,6 +1115,23 @@ export class WorkflowExecutor {
         workflow_integrity_digest: this.workflowManifest.digest,
       });
 
+      // M22 slice 24 (#301): skip markers must not remove the
+      // verification spine. lite_skip / skip_when_local_only on an
+      // I6/J1/J6 atom (or a lite_skip phase containing one) made
+      // lite and local-only runs complete with the spine never
+      // executed; the deterministic-gate lite_skipped verdict
+      // passed a spine gate the same way. The loader rejects
+      // these shapes; this is the direct-construction backstop,
+      // checked before condition/lite handling so the definition
+      // error surfaces instead of being skipped past.
+      const spineViolations = spineSkipViolations(phase);
+      if (spineViolations.length > 0) {
+        this.recordPhaseCost(phase, 'failed', phaseStartedAtMs);
+        this.fail(phase, 'spine_skip_forbidden',
+          `phase "${phase.id}": ${spineViolations.join('; ')} — fix the workflow definition`);
+        return;
+      }
+
       // M22 slice 23 (#299): a malformed condition must fail loud, not
       // silently decide the phase. A typo'd input_field read
       // input[undefined] !== equals and skipped a required phase
@@ -1479,8 +1502,12 @@ export class WorkflowExecutor {
         // is stop-like — it used to fall through both branches and
         // advance past a failed gate, human gates included.
         const stopLike = onFail !== 'advance-with-warning';
-        if (stopLike && budgetExceeded && phase.gate?.type !== 'human') {
+        if (stopLike && budgetExceeded && phase.gate?.type !== 'human'
+          && !isSpineAtom(phase.gate?.atom)) {
           // M21 #246: turn budget exceeded — auto-advance with the
+          // M22 slice 24 (#301): except past a failed spine gate
+          // atom — the atom path already refused to auto-advance
+          // spine failures, the gate path advanced past them.
           // budget_exceeded event already logged, instead of another
           // stop/resume loop on the same gate. Human gates excluded.
           console.warn(`  ⚠ budget_exceeded: gate soft-failed, auto-advancing phase "${phase.id}": ${safeJson(gateResult)}`);

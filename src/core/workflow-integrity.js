@@ -1,6 +1,43 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 
+// Verification spine (M21 #246): these atoms' failures are never
+// auto-advanced past, even when a phase turn budget is exceeded.
+// M22 slice 24 (#301): they are also never skippable — lite_skip /
+// skip_when_local_only markers on a spine atom (or a lite_skip phase
+// containing one, as atom or gate atom) silently removed the full
+// test run / TDD seal / CR review from lite and local-only runs,
+// and the loader accepted the shapes. Shared by loader (reject at
+// load) and executor (fail loud on direct construction).
+const SPINE_ATOM_PREFIXES = ['I6', 'J1.', 'J6.'];
+
+export function isSpineAtom(atomId) {
+  return SPINE_ATOM_PREFIXES.some((prefix) => String(atomId || '').startsWith(prefix));
+}
+
+export function spineSkipViolations(phase) {
+  const violations = [];
+  if (!phase || typeof phase !== 'object') return violations;
+  for (const atomRef of phase.atoms || []) {
+    if (!isSpineAtom(atomRef?.id)) continue;
+    if (atomRef.lite_skip) {
+      violations.push(`atom "${atomRef.id}" is verification spine and must not carry lite_skip`);
+    }
+    if (atomRef.skip_when_local_only) {
+      violations.push(`atom "${atomRef.id}" is verification spine and must not carry skip_when_local_only`);
+    }
+  }
+  if (phase.lite_skip) {
+    const spineAtom = (phase.atoms || []).find((atomRef) => isSpineAtom(atomRef?.id));
+    if (spineAtom) {
+      violations.push(`phase is lite_skip but contains verification-spine atom "${spineAtom.id}"`);
+    } else if (isSpineAtom(phase.gate?.atom)) {
+      violations.push(`phase is lite_skip but its gate atom "${phase.gate.atom}" is verification spine`);
+    }
+  }
+  return violations;
+}
+
 export const STRICT_CORPS_FORBIDDEN_ADAPTERS = new Set(['stub']);
 export const STRICT_CORPS_FORBIDDEN_STATUSES = new Set(['task_queued', 'pencil_stubbed']);
 

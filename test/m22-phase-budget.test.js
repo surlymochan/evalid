@@ -2271,16 +2271,19 @@ describe('M22 slice 14 audit fixes (#281)', () => {
   test('rerun target atom skipped by ceremony fails loud, not zero-atom completion', async () => {
     const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s14-rerun-'));
     try {
-      const registry = mockRegistry(projectRoot, 'I6a.tdd.run',
+      // M22 slice 24 (#301): ceremony atom, not spine — a spine atom
+      // with skip_when_local_only is now a definition error
+      // (spine_skip_forbidden) before rerun handling.
+      const registry = mockRegistry(projectRoot, 'A1.issue.create_or_patch',
         `export default async function run() { return { ok: false }; }`);
       const ex = make14(projectRoot, registry,
-        phase14({ atoms: [{ id: 'I6a.tdd.run', skip_when_local_only: true }] }),
+        phase14({ atoms: [{ id: 'A1.issue.create_or_patch', skip_when_local_only: true }] }),
         { remote_available: false });
       mkdirSync(resolve(projectRoot, '.as-xflow'), { recursive: true });
       writeFileSync(resolve(projectRoot, '.as-xflow', 'workflow-state.json'), JSON.stringify({
         workflow: WORKFLOW.name, change_id: 'chg-m22s14',
         completed_phases: [], last_completed_phase: null,
-        rerun: { phase_id: 'execute', atom_id: 'I6a.tdd.run' },
+        rerun: { phase_id: 'execute', atom_id: 'A1.issue.create_or_patch' },
       }), 'utf8');
       await assert.rejects(() => ex.run(), /rerun/);
     } finally {
@@ -4205,6 +4208,128 @@ describe('M22 slice 23 audit fixes (#299)', () => {
           '    gate: { type: artifact-verify, on_fail: stop }',
         ]), { skipRuntimeChecks: true }),
         /artifact-verify gate has no required artifacts/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// M22 slice 24 (#301): skip markers must not remove the verification
+// spine. lite_skip / skip_when_local_only on an I6/J1/J6 atom, or a
+// lite_skip phase containing one, completed lite/local-only runs
+// with the spine never executed; budget auto-advance also advanced
+// past a failed spine gate atom. Loader accepted every shape.
+describe('M22 slice 24 audit fixes (#301)', () => {
+  const phase24 = (over = {}) => ({
+    id: 'verify', label: 'verify', required: true,
+    atoms: [{ id: 'J1.tests.run' }], gate: { type: 'skip', on_fail: 'stop' },
+    ...over,
+  });
+  function make24(projectRoot, phase, input = {}, body = null) {
+    seedChange(projectRoot, 'chg-m22s24');
+    const marker = resolve(projectRoot, 'marker.txt');
+    const registry = mockRegistry(projectRoot, 'J1.tests.run', body
+      || (`import { writeFileSync } from 'node:fs';\n`
+        + `export default async function run() { writeFileSync(${JSON.stringify(marker)}, 'ran'); return { ok: true }; }`));
+    return {
+      marker,
+      executor: new WorkflowExecutor({
+        workflow: WORKFLOW, phases: [phase], registry,
+        projectRoot, changeId: 'chg-m22s24',
+        input: { remote_available: true, ...input }, exitOnFailure: false,
+      }),
+    };
+  }
+
+  test('spine skip markers fail loud instead of completing without the spine', async () => {
+    for (const [phase, input] of [
+      [phase24({ atoms: [{ id: 'J1.tests.run', lite_skip: true }] }), { lite: true }],
+      [phase24({ lite_skip: true }), { lite: true }],
+      [phase24({ atoms: [{ id: 'J1.tests.run', skip_when_local_only: true }] }),
+        { remote_available: false }],
+      [phase24({
+        atoms: [{ id: 'J1.tests.run', lite_skip: true }],
+        gate: { type: 'deterministic', atom: 'J1.tests.run', on_fail: 'stop' },
+      }), { lite: true }],
+      // Definition error surfaces even when this run would not skip.
+      [phase24({ atoms: [{ id: 'J1.tests.run', lite_skip: true }] }), {}],
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s24-spine-'));
+      try {
+        const { executor, marker } = make24(projectRoot, phase, input);
+        await assert.rejects(() => executor.run(), /spine_skip_forbidden/);
+        assert.equal(existsSync(marker), false);
+        const log = readLog(projectRoot);
+        assert.equal(log.some((entry) => entry.kind === 'workflow_completed'), false);
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('budget auto-advance does not advance past a failed spine gate', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s24-gate-'));
+    try {
+      const phase = phase24({
+        turn_budget: 1, atoms: [],
+        gate: { type: 'deterministic', atom: 'J1.tests.run', on_fail: 'stop' },
+      });
+      const failBody = `export default async function run() { return { ok: false, error: 'red' }; }`;
+      const first = make24(projectRoot, phase, {}, failBody);
+      await assert.rejects(() => first.executor.run(), /gate_failed/);
+      // Second entry exceeds the cap: auto_advance must not wave a
+      // failing spine gate through.
+      const second = make24(projectRoot, phase, {}, failBody);
+      await assert.rejects(() => second.executor.run(), /gate_failed/);
+      const log = readLog(projectRoot);
+      assert.equal(log.some((entry) => entry.kind === 'workflow_completed'), false);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('non-spine skip markers and unmarked spine still behave', async () => {
+    const liteRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s24-ctl-'));
+    try {
+      const { executor, marker } = make24(liteRoot, phase24(), { lite: true });
+      await executor.run();
+      assert.equal(existsSync(marker), true);
+    } finally {
+      rmSync(liteRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('loader rejects spine skip markers', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'evalid-m22s24-loader-'));
+    try {
+      const write = (name, phaseLines) => {
+        const path = resolve(projectRoot, name);
+        writeFileSync(path, [
+          'name: probe', 'version: 1', 'track: lite', 'requires: {}', 'phases:',
+          '  - id: verify', '    label: verify', '    required: true',
+          ...phaseLines, '',
+        ].join('\n'), 'utf8');
+        return path;
+      };
+      assert.throws(
+        () => loadWorkflow(write('atom.yaml', [
+          '    atoms:', '      - id: J1.tests.run', '        lite_skip: true',
+          '    gate: { type: skip, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /verification spine and must not carry lite_skip/);
+      assert.throws(
+        () => loadWorkflow(write('local.yaml', [
+          '    atoms:', '      - id: J6.cr.review', '        skip_when_local_only: true',
+          '    gate: { type: skip, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /verification spine and must not carry skip_when_local_only/);
+      assert.throws(
+        () => loadWorkflow(write('phase.yaml', [
+          '    lite_skip: true',
+          '    atoms:', '      - id: I6a.tdd.run',
+          '    gate: { type: skip, on_fail: stop }',
+        ]), { skipRuntimeChecks: true }),
+        /lite_skip but contains verification-spine atom/);
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }
